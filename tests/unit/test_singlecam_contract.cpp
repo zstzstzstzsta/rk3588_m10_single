@@ -255,6 +255,8 @@ int main() {
         for (const char *bad_body : {
                  R"({"mode":"static","ip":"999.1.1.1","netmask":"255.255.255.0"})",
                  R"({"mode":"static","ip":"192.168.1.10","netmask":"bad_mask"})",
+                 R"({"mode":"static","ip":"192.168.1.10","netmask":"255.0.255.0"})",
+                 R"({"mode":"static","ip":"192.168.1.10","netmask":"0.0.0.0"})",
                  R"({"mode":"static","ip":"192.168.1.10","netmask":"255.255.255.0","gateway":"bad_gw"})",
                  R"({"mode":"static","ip":"192.168.1.10","netmask":"255.255.255.0","dns":["bad_dns"]})",
                  R"({"mode":"auto"})"

@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -103,6 +104,17 @@ bool isValidIpv4(const std::string &ip_str) {
     if (ip_str.empty()) return false;
     struct in_addr addr{};
     return (::inet_pton(AF_INET, ip_str.c_str(), &addr) == 1);
+}
+
+// A netmask must be a contiguous run of leading 1 bits (255.255.255.0), not
+// merely a syntactically valid IPv4 address (255.0.255.0 is not routable).
+bool isValidNetmask(const std::string &mask_str) {
+    struct in_addr addr{};
+    if (::inet_pton(AF_INET, mask_str.c_str(), &addr) != 1) return false;
+    const uint32_t mask = ntohl(addr.s_addr);
+    if (mask == 0U) return false;
+    const uint32_t inverted = ~mask;
+    return (inverted & (inverted + 1U)) == 0U;
 }
 
 std::string readDefaultGateway(const std::string &iface_name = "eth0") {
@@ -553,7 +565,7 @@ void AfHttpServer::registerRoutes() {
         const float zoom_mag = pipeline_ ? pipeline_->getCurrentZoom() : cfg_snap.min_zoom_mag;
         const float target_zoom = pipeline_ ? pipeline_->getTargetZoom() : zoom_mag;
         const int zoom_step = motor_ ? motor_->readZoomPosition() : -399;
-        const int focus_step = motor_ ? motor_->getCurrentStep() : -715;
+        const int focus_step = motor_ ? motor_->getCurrentStep() : kDefaultHomeFocusStep;
         const bool pos_valid = motor_ ? motor_->isPositionValid() : false;
 
         nlohmann::json j = {
@@ -1032,8 +1044,8 @@ void AfHttpServer::registerRoutes() {
                 return HttpResponse::error(400, "Missing static netmask", "400 Bad Request");
             }
             netmask = trimCopy(body["netmask"].get<std::string>());
-            if (!isValidIpv4(netmask)) {
-                return HttpResponse::error(400, "Invalid static netmask", "400 Bad Request");
+            if (!isValidNetmask(netmask)) {
+                return HttpResponse::error(400, "Invalid static netmask (must be a contiguous IPv4 mask)", "400 Bad Request");
             }
 
             if (body.contains("gateway")) {

@@ -342,11 +342,19 @@ void MppRtspEncoder::pushV4l2DmaBuf(int src_dma_fd, int src_w, int src_h) {
 
     if (cfg_.fps > 0 && cfg_.fps < 30) {
         const auto now = std::chrono::steady_clock::now();
-        const auto min_interval = std::chrono::microseconds(1000000 / cfg_.fps);
-        if (last_push_time_.time_since_epoch().count() != 0 && (now - last_push_time_) < min_interval) {
+        const auto interval = std::chrono::microseconds(1000000 / cfg_.fps);
+        if (!push_clock_started_) {
+            push_clock_started_ = true;
+            next_push_time_ = now;
+        }
+        if (now < next_push_time_) {
             return;
         }
-        last_push_time_ = now;
+        // Advance the output phase by exactly one interval. If the source
+        // stalled, skip the missed slots instead of emitting a catch-up burst.
+        do {
+            next_push_time_ += interval;
+        } while (next_push_time_ <= now);
     }
 
     int slot_idx = -1;

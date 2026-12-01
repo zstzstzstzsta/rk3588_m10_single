@@ -85,6 +85,20 @@ wd_log() {
     printf '[%s] [watchdog] %s\n' "${_ts}" "$*" >> "${LOGFILE}" 2>/dev/null || true
 }
 
+# Monotonic seconds since boot for watchdog deadlines. Wall-clock time is not
+# safe here: chronyd may step the clock backwards after a battery-less cold
+# boot, which would stall health probes until the wall clock catches up.
+monotonic_now() {
+    if [ -r /proc/uptime ]; then
+        _up="$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+        case "${_up}" in
+            ''|*[!0-9]*) ;;
+            *) printf '%s\n' "${_up}"; return 0 ;;
+        esac
+    fi
+    date +%s 2>/dev/null || echo 0
+}
+
 # A pid is usable only when it is numeric and /proc/<pid> still exists.
 pid_alive() {
     _p="$1"
@@ -360,7 +374,7 @@ kill_daemon_gracefully() {
 
 run_watchdog() {
     trap 'exit 0' TERM INT
-    _start_ts="$(date +%s 2>/dev/null || echo 0)"
+    _start_ts="$(monotonic_now)"
     _last_health_ts=0
     _health_fails=0
     _restart_history=""
@@ -378,7 +392,7 @@ run_watchdog() {
         cap_file_size "${LOGFILE}" "${LOG_MAX_BYTES}" "${LOG_KEEP_BYTES}"
         cap_file_size "${DECISION_LOG}" "${DECISION_LOG_MAX_BYTES}" "${DECISION_LOG_KEEP_BYTES}"
 
-        _now="$(date +%s 2>/dev/null || echo 0)"
+        _now="$(monotonic_now)"
         _pid="$(running_pid)"
 
         if [ -z "${_pid}" ]; then
@@ -412,7 +426,7 @@ run_watchdog() {
             _new_pid="$!"
             echo "${_new_pid}" > "${PIDFILE}" 2>/dev/null || true
 
-            _now="$(date +%s 2>/dev/null || echo 0)"
+            _now="$(monotonic_now)"
             _restart_history="${_recent} ${_now}"
             _start_ts="${_now}"
             _last_health_ts=0

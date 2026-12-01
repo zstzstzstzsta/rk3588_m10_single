@@ -96,7 +96,11 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> total_bytes_sent_{0};
     std::chrono::steady_clock::time_point last_stat_time_;
-    std::chrono::steady_clock::time_point last_push_time_{};
+    // Phase accumulator for lowering the source frame rate. Advancing by an
+    // exact interval keeps the average output rate on target instead of
+    // drifting to half speed when the source is not an integer multiple.
+    bool push_clock_started_{false};
+    std::chrono::steady_clock::time_point next_push_time_{};
 };
 
 } // namespace media

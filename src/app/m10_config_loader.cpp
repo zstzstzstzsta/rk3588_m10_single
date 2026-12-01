@@ -175,7 +175,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
         server_cfg.last_zoom_mag = std::isfinite(z)
             ? std::clamp(z, server_cfg.min_zoom_mag, server_cfg.max_zoom_mag)
             : server_cfg.min_zoom_mag;
-        const int f = iniparser_getint(ini, "motor:last_focus_step", -716);
+        const int f = iniparser_getint(ini, "motor:last_focus_step", kDefaultHomeFocusStep);
         server_cfg.last_focus_step = std::clamp(f, server_cfg.min_focus_step, server_cfg.max_focus_step);
     }
 

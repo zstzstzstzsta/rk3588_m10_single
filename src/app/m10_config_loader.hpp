@@ -11,6 +11,9 @@ constexpr float kMinOpticalZoomMag = 1.00f;
 constexpr float kMaxOpticalZoomMag = 3.24f;
 constexpr int kDefaultZoomPsumMax = 36;
 constexpr float kDefaultMotorBeatPeriodSec = 0.0112f;
+// Factory focus step at 1.00x. Shared by config defaults and POST /api/af/home
+// so a reset does not land one step away from the boot-time position.
+constexpr int kDefaultHomeFocusStep = -716;
 
 struct M10ServerConfig {
     std::string lens_type{"E5739A_MS41908"};
@@ -47,7 +50,7 @@ struct M10ServerConfig {
     bool roi_ae_sync{false};
     bool parfocal_track{true};
     float last_zoom_mag{1.00f};
-    int last_focus_step{-716};
+    int last_focus_step{kDefaultHomeFocusStep};
 
     // Single-camera 4000x3000 capture & 1280x960 4:3 preview
     std::string camera_device{"/dev/video22"};

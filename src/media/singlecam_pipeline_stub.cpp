@@ -60,7 +60,7 @@ bool SingleCamPipelineManager::triggerHome(bool restore_saved) {
     } else {
         current_zoom_mag_.store(1.00f);
         target_zoom_mag_.store(1.00f);
-        persistFocusAndZoomState(1.00f, -715);
+        persistFocusAndZoomState(1.00f, kDefaultHomeFocusStep);
     }
     return true;
 }

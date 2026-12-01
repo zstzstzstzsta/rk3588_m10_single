@@ -388,7 +388,7 @@ void SingleCamPipelineManager::runHomeSequence(bool restore_saved) {
     }
     float restored_mag = 1.00f;
     int restored_z = -399;
-    int restored_f = -715;
+    int restored_f = kDefaultHomeFocusStep;
     if (ok) {
         const M10ServerConfig cfg = getServerConfig();
         motor_->setPsumMax(cfg.zoom_psum_max);

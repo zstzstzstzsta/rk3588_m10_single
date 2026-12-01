@@ -1,6 +1,6 @@
 (function () {
     const state = {
-        currentStep: -715,
+        currentStep: -716,
         zoomStep: -399,
         zoomMag: 1.00,
         minZoom: 1.00,
