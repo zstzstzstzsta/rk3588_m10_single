@@ -94,7 +94,6 @@ target_include_directories(m10_single_app
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src/app
         ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/iniparser
-    PRIVATE
         ${LIXIN_CXX_UTILS_DIR}/3rd_party
 )
 target_link_libraries(m10_single_app PUBLIC

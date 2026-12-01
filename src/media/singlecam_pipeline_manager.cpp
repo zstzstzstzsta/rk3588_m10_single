@@ -1,5 +1,7 @@
 #include "singlecam_pipeline_manager.hpp"
 
+#include "af_server_types.hpp"
+#include "m10_log.hpp"
 #include "mpp_rtsp_encoder.hpp"
 #include "mpp_rtsp_packetizer.hpp"
 #include "rkaiq_af_adapter.hpp"
@@ -117,6 +119,15 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
     af_engine_->setConfig(toAfAlgoConfig(af_cfg));
     af_engine_->attachActuator(&actuator_adapter_);
     af_engine_->setStatsProvider(&stats_adapter_);
+    af_engine_->setLogCallback([](const std::string &type, int step, float fv,
+                                  const std::string &note) {
+        if (note.empty()) {
+            Log::get("AF")->info("[{}] step={} fv={:.2f}", type, step, fv);
+        } else {
+            Log::get("AF")->info("[{}] step={} fv={:.2f} {}", type, step, fv, note);
+        }
+        TelemetryLogger::getInstance().log(type, step, step, 0, 0, 0, fv, "", note);
+    });
 
     caf_service_.configure(
         [this]() -> CafLiveSample {

@@ -36,7 +36,7 @@ int main() {
     assert(srv_cfg.preview_height == 720);
     assert(srv_cfg.roi_cx == 2000);
     assert(srv_cfg.roi_cy == 1500);
-    assert(srv_cfg.roi_size == 512);
+    assert(srv_cfg.roi_size == 1066);
     assert(std::fabs(srv_cfg.min_zoom_mag - 1.00f) < 1e-4f);
     assert(std::fabs(srv_cfg.max_zoom_mag - 3.24f) < 1e-4f);
     assert(srv_cfg.rtsp_codec == "h265");

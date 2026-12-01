@@ -11,7 +11,7 @@
         homeState: 'idle',
         roiCx: 2000,
         roiCy: 1500,
-        roiSize: 512,
+        roiSize: 1066,
         frameW: 4000,
         frameH: 3000,
         showGrid: false,
