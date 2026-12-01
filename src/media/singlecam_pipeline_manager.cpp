@@ -88,6 +88,8 @@ struct SingleCamPipelineManager::JpegHwState {
     int fullres_hs{0};
     int fullres_vs{0};
 
+    int configured_w{0};
+    int configured_h{0};
     int configured_quality{75};
 };
 
@@ -174,6 +176,8 @@ bool SingleCamPipelineManager::initPersistentJpegEncoder() {
     jpeg_hw_->fullres_h = cfg.camera_height;
     jpeg_hw_->fullres_hs = media::align16(cfg.camera_width);
     jpeg_hw_->fullres_vs = media::align16(cfg.camera_height);
+    jpeg_hw_->configured_w = jpeg_hw_->preview_w;
+    jpeg_hw_->configured_h = jpeg_hw_->preview_h;
     jpeg_hw_->configured_quality = std::clamp(cfg.jpeg_quality, 10, 99);
 
     if (mpp_buffer_group_get_internal(&jpeg_hw_->grp, MPP_BUFFER_TYPE_DRM) != MPP_OK || !jpeg_hw_->grp) {
@@ -258,10 +262,9 @@ bool SingleCamPipelineManager::encodeJpegSlot(void *mpp_buf_ptr, int w, int h, i
         return false;
     }
     MppBuffer mpp_buf = static_cast<MppBuffer>(mpp_buf_ptr);
+    const int clean_q = std::clamp(quality, 10, 99);
 
-    // Reconfigure prep geometry if switching between preview (1280x960) and fullres (4000x3000)
-    static thread_local int last_w = 0, last_h = 0, last_q = 0;
-    if (last_w != w || last_h != h || last_q != quality) {
+    if (jpeg_hw_->configured_w != w || jpeg_hw_->configured_h != h || jpeg_hw_->configured_quality != clean_q) {
         MppEncCfg enc_cfg = nullptr;
         mpp_enc_cfg_init(&enc_cfg);
         mpp_enc_cfg_set_s32(enc_cfg, "prep:width", w);
@@ -269,13 +272,13 @@ bool SingleCamPipelineManager::encodeJpegSlot(void *mpp_buf_ptr, int w, int h, i
         mpp_enc_cfg_set_s32(enc_cfg, "prep:hor_stride", hs);
         mpp_enc_cfg_set_s32(enc_cfg, "prep:ver_stride", vs);
         mpp_enc_cfg_set_s32(enc_cfg, "prep:format", MPP_FMT_YUV420SP);
-        mpp_enc_cfg_set_s32(enc_cfg, "jpeg:q_factor", std::clamp(quality, 10, 99));
+        mpp_enc_cfg_set_s32(enc_cfg, "jpeg:q_factor", clean_q);
         MPP_RET cfg_ret = jpeg_hw_->mpi->control(jpeg_hw_->ctx, MPP_ENC_SET_CFG, enc_cfg);
         mpp_enc_cfg_deinit(enc_cfg);
         if (cfg_ret != MPP_OK) return false;
-        last_w = w;
-        last_h = h;
-        last_q = quality;
+        jpeg_hw_->configured_w = w;
+        jpeg_hw_->configured_h = h;
+        jpeg_hw_->configured_quality = clean_q;
     }
 
     MppFrame frame = nullptr;
@@ -286,7 +289,7 @@ bool SingleCamPipelineManager::encodeJpegSlot(void *mpp_buf_ptr, int w, int h, i
     mpp_frame_set_height(frame, h);
     mpp_frame_set_hor_stride(frame, hs);
     mpp_frame_set_ver_stride(frame, vs);
-    mpp_frame_set_eos(frame, 1);
+    mpp_frame_set_eos(frame, 0);
 
     bool ok = false;
     if (jpeg_hw_->mpi->encode_put_frame(jpeg_hw_->ctx, frame) == MPP_OK) {
@@ -451,6 +454,20 @@ void SingleCamPipelineManager::runHomeSequence() {
         home_state_.store(static_cast<int>(HomeState::FAILED));
         return;
     }
+    abortAf();
+    {
+        std::lock_guard<std::mutex> lock(af_mutex_);
+        if (af_thread_.joinable()) {
+            af_thread_.join();
+        }
+    }
+
+    MotionLeaseGuard lease(*motor_, "home_task", 500);
+    if (!lease.acquired()) {
+        home_state_.store(static_cast<int>(HomeState::FAILED));
+        return;
+    }
+
     bool ok = motor_->isPositionValid();
     if (!ok) {
         ok = motor_->init(true);
@@ -460,7 +477,8 @@ void SingleCamPipelineManager::runHomeSequence() {
     if (ok) {
         const M10ServerConfig cfg = getServerConfig();
         motor_->setPsumMax(cfg.zoom_psum_max);
-        ok = motor_->setZoomFocusPosition(-399, -715);
+        motor_->setDistanceCurve(cfg.distance_curve, "home_task");
+        ok = motor_->setZoomFocusPosition(-399, -715, "home_task");
     }
     if (ok) {
         M10ZoomTrackingModel::getInstance().resetPersistentChannel();
@@ -566,7 +584,9 @@ AfState SingleCamPipelineManager::getAfState() const {
 }
 
 void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast) {
+    const std::string lease_owner = post_zoom_fast ? "post_zoom_af" : "af_task";
     auto finish = [this]() {
+        actuator_adapter_.setLeaseOwner("");
         post_zoom_af_pending_.store(false);
         af_busy_.store(false);
     };
@@ -576,7 +596,7 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
         return;
     }
 
-    MotionLeaseGuard lease(*motor_, post_zoom_fast ? "post_zoom_af" : "af_task", 500);
+    MotionLeaseGuard lease(*motor_, lease_owner, 500);
     if (!lease.acquired()) {
         finish();
         return;
@@ -595,7 +615,7 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
         ThreePointApexAf tpa;
         ThreePointApexResult res = tpa.run(
             cur_f,
-            [this](int step) { return motor_->moveTo(step, false); },
+            [this, &lease_owner](int step) { return motor_->moveTo(step, false, lease_owner); },
             [this]() { return stats_provider_->sample().normalized_fv; },
             [this]() { return af_abort_req_.load(); },
             tpa_cfg);
@@ -609,6 +629,7 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
     }
 
     if (af_engine_) {
+        actuator_adapter_.setLeaseOwner(lease_owner);
         af_engine_->setConfig(toAfAlgoConfig(cfg));
         AfResult res = force_global ? af_engine_->runGlobalSweep() : af_engine_->runOneShot();
         last_best_fv_.store(af_engine_->getBestFv());
@@ -679,12 +700,12 @@ void SingleCamPipelineManager::motorWorkerLoop() {
                                    : motor_->getCurrentStep();
 
             bool step_done = false;
-            if (!motor_->streamStep(step_z, step_f, &step_done)) {
+            if (!motor_->streamStep(step_z, step_f, &step_done, "zoom_worker")) {
                 break;
             }
             current_zoom_mag_.store(model.magForZoomStep(motor_->readZoomPosition()));
         }
-        motor_->streamStop();
+        motor_->streamStop("zoom_worker");
         current_zoom_mag_.store(model.magForZoomStep(motor_->readZoomPosition()));
         zooming_.store(false);
         lease.release();

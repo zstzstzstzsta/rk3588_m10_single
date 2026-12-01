@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rkdv_m10_lens/lens_motor_base.hpp>
+#include <rkdv_m10_lens/m10_lens_motor.hpp>
 #include <rkdv_af_core/af_interfaces.hpp>
 
 #include <atomic>
@@ -20,10 +21,21 @@ public:
 
     void attachMotor(ILensMotor *motor) { motor_ = motor; }
     ILensMotor *motor() const { return motor_; }
+    void setLeaseOwner(const std::string &owner) { lease_owner_ = owner; }
+    const std::string &leaseOwner() const { return lease_owner_; }
 
     bool moveTo(int step) override {
         if (!motor_) return false;
-        const bool ok = motor_->moveTo(step, false);
+        bool ok = false;
+        if (!lease_owner_.empty()) {
+            if (auto *m10 = dynamic_cast<M10LensMotor *>(motor_)) {
+                ok = m10->moveTo(step, false, lease_owner_);
+            } else {
+                ok = motor_->moveTo(step, false);
+            }
+        } else {
+            ok = motor_->moveTo(step, false);
+        }
         if (ok) {
             const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -74,6 +86,7 @@ public:
 
 private:
     ILensMotor *motor_ = nullptr;
+    std::string lease_owner_;
     std::atomic<int64_t> last_ack_us_{0};
 };
 

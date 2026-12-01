@@ -47,7 +47,6 @@ int main(int argc, char *argv[]) {
     rkdv::af::M10LensMotor motor;
     motor.setTravelRange(af_cfg.min_step, af_cfg.max_step);
     motor.setBacklashSteps(af_cfg.backlash_steps);
-    motor.setDistanceCurve(srv_cfg.distance_curve);
 
     rkdv::af::M10AfStatsProvider stats_provider;
     stats_provider.setStepCallbacks(

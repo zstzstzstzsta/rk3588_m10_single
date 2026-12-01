@@ -1,16 +1,24 @@
 #include "af_http_server.hpp"
+#include "m10_af_core_adapters.hpp"
 #include "m10_af_stats_provider.hpp"
 #include "m10_config_loader.hpp"
 #include "rkaiq_af_adapter.hpp"
 #include "singlecam_pipeline_manager.hpp"
 
 #include <rkdv_m10_lens/m10_lens_motor.hpp>
+#include <rkdv_m10_lens/m10_sdk.h>
 
 #include <cassert>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
 #include <string>
+
+extern "C" {
+struct m10 *m10_create_mock(int homed, int pos_valid, int zoom, int focus, int zoom_idx, int dist);
+void m10_free_mock(struct m10 *lens);
+}
 
 using namespace rkdv::af;
 
@@ -130,6 +138,35 @@ int main() {
         req.body = R"({"mode": "HYBRID"})";
         HttpResponse resp = server.dispatchRequestForTest(req);
         assert(resp.status_code == 400);
+    }
+
+    // Verify M10FocusActuatorAdapter propagates lease owner under MotionLeaseGuard
+    {
+        struct m10 *mock = m10_create_mock(1, 1, -399, -715, 0, 0);
+        assert(mock != nullptr);
+        M10LensMotor leased_motor;
+        leased_motor.injectMockLensForTest(mock, true);
+
+        MotionLeaseGuard lease(leased_motor, "af_task", 0);
+        assert(lease.acquired());
+
+        M10FocusActuatorAdapter adapter(&leased_motor);
+        errno = 0;
+        assert(!adapter.moveTo(-600));
+        assert(errno == EBUSY);
+
+        adapter.setLeaseOwner("af_task");
+        assert(adapter.moveTo(-600));
+        assert(leased_motor.getCurrentStep() == -600);
+
+        adapter.setLeaseOwner("");
+        errno = 0;
+        assert(!adapter.moveTo(-500));
+        assert(errno == EBUSY);
+
+        lease.release();
+        leased_motor.injectMockLensForTest(nullptr, false);
+        m10_free_mock(mock);
     }
 
     RkaiqAfAdapter::setRoiWindowHookForTesting(nullptr);
