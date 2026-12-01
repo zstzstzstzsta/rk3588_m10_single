@@ -103,8 +103,9 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
     roi_cy_ = std::clamp(srv_cfg.roi_cy, 0, srv_cfg.camera_height);
     roi_size_ = std::clamp(srv_cfg.roi_size, 32, std::min(srv_cfg.camera_width, srv_cfg.camera_height));
 
-    current_zoom_mag_.store(srv_cfg.min_zoom_mag);
-    target_zoom_mag_.store(srv_cfg.min_zoom_mag);
+    parfocal_track_enabled_.store(srv_cfg.parfocal_track);
+    current_zoom_mag_.store(srv_cfg.last_zoom_mag);
+    target_zoom_mag_.store(srv_cfg.last_zoom_mag);
 
     if (stats_provider_) {
         stats_provider_->setRoi(roi_cx_, roi_cy_, roi_size_);
@@ -285,7 +286,7 @@ bool SingleCamPipelineManager::start() {
     jpeg_thread_ = std::thread(&SingleCamPipelineManager::jpegWorkerLoop, this);
     motor_thread_ = std::thread(&SingleCamPipelineManager::motorWorkerLoop, this);
 
-    triggerHome();
+    triggerHome(true);
     caf_service_.start();
     Log::get("Pipeline")->info("SingleCam pipeline started: cam={}x{} rtsp={}x{} ({} {}kbps)",
                                cfg.camera_width, cfg.camera_height, rtsp_cfg.width, rtsp_cfg.height,
@@ -339,7 +340,7 @@ void SingleCamPipelineManager::stop() {
     }
 }
 
-bool SingleCamPipelineManager::triggerHome() {
+bool SingleCamPipelineManager::triggerHome(bool restore_saved) {
     if (home_state_.load() == static_cast<int>(HomeState::HOMING)) {
         return false;
     }
@@ -347,11 +348,11 @@ bool SingleCamPipelineManager::triggerHome() {
         home_thread_.join();
     }
     home_state_.store(static_cast<int>(HomeState::HOMING));
-    home_thread_ = std::thread(&SingleCamPipelineManager::runHomeSequence, this);
+    home_thread_ = std::thread(&SingleCamPipelineManager::runHomeSequence, this, restore_saved);
     return true;
 }
 
-void SingleCamPipelineManager::runHomeSequence() {
+void SingleCamPipelineManager::runHomeSequence(bool restore_saved) {
     if (!motor_) {
         home_state_.store(static_cast<int>(HomeState::FAILED));
         return;
@@ -376,19 +377,32 @@ void SingleCamPipelineManager::runHomeSequence() {
     } else {
         ok = motor_->home();
     }
+    float restored_mag = 1.00f;
+    int restored_z = -399;
+    int restored_f = -715;
     if (ok) {
         const M10ServerConfig cfg = getServerConfig();
         motor_->setPsumMax(cfg.zoom_psum_max);
         motor_->setDistanceCurve(cfg.distance_curve, "home_task");
-        ok = motor_->setZoomFocusPosition(-399, -715, "home_task");
+        if (restore_saved) {
+            restored_mag = std::clamp(cfg.last_zoom_mag, cfg.min_zoom_mag, cfg.max_zoom_mag);
+            restored_z = static_cast<int>(std::lround(M10ZoomTrackingModel::getInstance().zoomStepForMag(restored_mag)));
+            restored_f = std::clamp(cfg.last_focus_step, cfg.min_focus_step, cfg.max_focus_step);
+        }
+        ok = motor_->setZoomFocusPosition(restored_z, restored_f, "home_task");
     }
     if (ok) {
         M10ZoomTrackingModel::getInstance().resetPersistentChannel();
-        current_zoom_mag_.store(1.00f);
-        target_zoom_mag_.store(1.00f);
+        current_zoom_mag_.store(restored_mag);
+        target_zoom_mag_.store(restored_mag);
         home_state_.store(static_cast<int>(HomeState::READY));
-        std::cout << "[SingleCam] Async homing completed: zoom=-399, focus=-715 (1.00X)\n";
-        Log::get("Motor")->info("Async homing completed: zoom=-399, focus=-715 (1.00X)");
+        std::cout << "[SingleCam] Async homing completed: zoom=" << restored_z
+                  << ", focus=" << restored_f << " (" << restored_mag << "X)\n";
+        Log::get("Motor")->info("Async homing completed: zoom={}, focus={} ({:.2f}X)",
+                                restored_z, restored_f, restored_mag);
+        if (!restore_saved) {
+            persistFocusAndZoomState(restored_mag, restored_f);
+        }
     } else {
         home_state_.store(static_cast<int>(HomeState::FAILED));
         std::cerr << "[SingleCam] Async homing FAILED\n";
@@ -535,8 +549,10 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
         if (threePointLockSucceeded(res)) {
             const float best = std::max({res.fv0, res.fv_plus, res.fv_minus});
             last_best_fv_.store(best);
-            model.updateValidChannel(motor_->readZoomPosition(), motor_->getCurrentStep(), 30, 1.30f);
-            Log::get("AF")->info("3-point fast sweep succeeded: step={}, fv={:.2f}", motor_->getCurrentStep(), best);
+            const int cur_step = motor_->getCurrentStep();
+            model.updateValidChannel(motor_->readZoomPosition(), cur_step, 30, 1.30f);
+            Log::get("AF")->info("3-point fast sweep succeeded: step={}, fv={:.2f}", cur_step, best);
+            persistFocusAndZoomState(current_zoom_mag_.load(), cur_step);
             finish();
             return;
         }
@@ -553,9 +569,11 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
         }
         AfResult res = force_global ? af_engine_->runGlobalSweep() : af_engine_->runOneShot();
         last_best_fv_.store(af_engine_->getBestFv());
+        const int cur_step = motor_->getCurrentStep();
         if (res.success) {
-            model.updateValidChannel(motor_->readZoomPosition(), motor_->getCurrentStep(), 30, 1.30f);
+            model.updateValidChannel(motor_->readZoomPosition(), cur_step, 30, 1.30f);
         }
+        persistFocusAndZoomState(current_zoom_mag_.load(), cur_step);
     }
     finish();
 }
@@ -627,11 +645,13 @@ void SingleCamPipelineManager::motorWorkerLoop() {
         }
         motor_->streamStop("zoom_worker");
         const float final_mag = model.magForZoomStep(motor_->readZoomPosition());
+        const int final_focus = motor_->getCurrentStep();
         current_zoom_mag_.store(final_mag);
         zooming_.store(false);
         lease.release();
         Log::get("Zoom")->info("Optical zoom reached {:.2f}X (zoom_step={}, focus_step={})",
-                               final_mag, motor_->readZoomPosition(), motor_->getCurrentStep());
+                               final_mag, motor_->readZoomPosition(), final_focus);
+        persistFocusAndZoomState(final_mag, final_focus);
 
         if (zoom_req_seq_.load(std::memory_order_acquire) == my_seq && running_.load()) {
             const HillClimbingConfig af_cfg = getAfConfig();
@@ -920,6 +940,27 @@ void SingleCamPipelineManager::setRoiAeSync(bool enabled) {
 bool SingleCamPipelineManager::isRoiAeSyncEnabled() const {
     std::lock_guard<std::mutex> lock(cfg_mutex_);
     return srv_cfg_.roi_ae_sync;
+}
+
+void SingleCamPipelineManager::setParfocalTrackEnabled(bool enabled) {
+    parfocal_track_enabled_.store(enabled);
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    srv_cfg_.parfocal_track = enabled;
+}
+
+void SingleCamPipelineManager::persistFocusAndZoomState(float zoom_mag, int focus_step) {
+    M10ServerConfig srv_snap;
+    HillClimbingConfig af_snap;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_.last_zoom_mag = std::clamp(zoom_mag, srv_cfg_.min_zoom_mag, srv_cfg_.max_zoom_mag);
+        srv_cfg_.last_focus_step = std::clamp(focus_step, srv_cfg_.min_focus_step, srv_cfg_.max_focus_step);
+        srv_snap = srv_cfg_;
+        af_snap = af_cfg_;
+    }
+    if (!srv_snap.config_file_path.empty()) {
+        M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+    }
 }
 
 } // namespace af

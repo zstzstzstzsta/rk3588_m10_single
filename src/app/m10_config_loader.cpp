@@ -9,13 +9,16 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <unistd.h>
 
 namespace rkdv {
 namespace af {
@@ -52,6 +55,51 @@ AfEvalSource parseEvalSource(const char *raw) {
         return AfEvalSource::CPU_COC_BOX7;
     }
     return AfEvalSource::ISP_HARDWARE;
+}
+
+void fsyncParentDir(const std::string &file_path) {
+    const size_t slash = file_path.find_last_of('/');
+    const std::string dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : file_path.substr(0, slash));
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
+    }
+}
+
+bool atomicWriteFileWithFsync(const std::string &target_path, const std::string &content) {
+    const std::string tmp_path = target_path + ".tmp";
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    size_t written = 0;
+    const char *buf = content.data();
+    const size_t total = content.size();
+    while (written < total) {
+        const ssize_t n = ::write(fd, buf + written, total - written);
+        if (n > 0) {
+            written += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ::close(fd);
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+    }
+    if (::fsync(fd) != 0) {
+        ::close(fd);
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    ::close(fd);
+    if (std::rename(tmp_path.c_str(), target_path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    fsyncParentDir(target_path);
+    return true;
 }
 
 } // namespace
@@ -118,6 +166,14 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     af_cfg.backlash_steps = server_cfg.backlash_steps;
     server_cfg.distance_curve = std::clamp(iniparser_getint(ini, "motor:distance_curve", 0), 0, 6);
     server_cfg.allow_raw_step = (iniparser_getboolean(ini, "motor:allow_raw_step", 0) != 0);
+    {
+        const float z = static_cast<float>(iniparser_getdouble(ini, "motor:last_zoom_mag", server_cfg.min_zoom_mag));
+        server_cfg.last_zoom_mag = std::isfinite(z)
+            ? std::clamp(z, server_cfg.min_zoom_mag, server_cfg.max_zoom_mag)
+            : server_cfg.min_zoom_mag;
+        const int f = iniparser_getint(ini, "motor:last_focus_step", -715);
+        server_cfg.last_focus_step = std::clamp(f, server_cfg.min_focus_step, server_cfg.max_focus_step);
+    }
 
     // [camera]
     server_cfg.camera_device = iniparser_getstring(ini, "camera:device", server_cfg.camera_device.c_str());
@@ -177,6 +233,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     server_cfg.roi_cy = iniparser_getint(ini, "af:roi_cy", server_cfg.camera_height / 2);
     server_cfg.roi_size = std::clamp(iniparser_getint(ini, "af:roi_size", 512), 32, std::min(server_cfg.camera_width, server_cfg.camera_height));
     server_cfg.roi_ae_sync = (iniparser_getboolean(ini, "af:roi_ae_sync", 1) != 0);
+    server_cfg.parfocal_track = (iniparser_getboolean(ini, "af:parfocal_track", 1) != 0);
 
     af_cfg.skip_frames = std::clamp(iniparser_getint(ini, "af:skip_frames", 2), 0, 10);
     {
@@ -317,13 +374,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
 bool M10ConfigLoader::saveToFile(const std::string &ini_path,
                                  const HillClimbingConfig &af_cfg,
                                  const M10ServerConfig &server_cfg) {
-    const std::string tmp_path = ini_path + ".tmp";
-    std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
-    if (!ofs.is_open()) {
-        std::cerr << "[M10ConfigLoader] Failed to write INI: " << tmp_path << "\n";
-        return false;
-    }
-
+    std::ostringstream ofs;
     const char *eval_str = (server_cfg.eval_source == AfEvalSource::CPU_TENENGRAD) ? "tenengrad"
                          : (server_cfg.eval_source == AfEvalSource::CPU_COC_BOX7) ? "coc"
                                                                                   : "isp";
@@ -361,6 +412,7 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
         << "roi_cy = " << server_cfg.roi_cy << "\n"
         << "roi_size = " << server_cfg.roi_size << "\n"
         << "roi_ae_sync = " << (server_cfg.roi_ae_sync ? "true" : "false") << "\n"
+        << "parfocal_track = " << (server_cfg.parfocal_track ? "true" : "false") << "\n"
         << "skip_frames = " << af_cfg.skip_frames << "\n"
         << "motor_settle_time_ms = " << af_cfg.motor_settle_time_ms << "\n"
         << "deep_blur_fv = " << af_cfg.deep_blur_fv << "\n"
@@ -410,7 +462,9 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
         << "max_focus_step = " << server_cfg.max_focus_step << "\n"
         << "backlash_steps = " << af_cfg.backlash_steps << "\n"
         << "distance_curve = " << server_cfg.distance_curve << "\n"
-        << "allow_raw_step = " << (server_cfg.allow_raw_step ? "true" : "false") << "\n\n"
+        << "allow_raw_step = " << (server_cfg.allow_raw_step ? "true" : "false") << "\n"
+        << "last_zoom_mag = " << fmtFloat(server_cfg.last_zoom_mag, 2) << "\n"
+        << "last_focus_step = " << server_cfg.last_focus_step << "\n\n"
 
         << "[zoom_dynamics]\n"
         << "zoom_psum_max = " << server_cfg.zoom_psum_max << "\n"
@@ -422,15 +476,8 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
         << "timeout_ms = " << server_cfg.isp_timeout_ms << "\n"
         << "fallback_cpu = " << (server_cfg.isp_fallback_cpu ? "true" : "false") << "\n";
 
-    ofs.flush();
-    bool good = ofs.good();
-    ofs.close();
-    if (!good) {
-        std::remove(tmp_path.c_str());
-        return false;
-    }
-    if (std::rename(tmp_path.c_str(), ini_path.c_str()) != 0) {
-        std::remove(tmp_path.c_str());
+    if (!atomicWriteFileWithFsync(ini_path, ofs.str())) {
+        std::cerr << "[M10ConfigLoader] Failed to write & fsync INI: " << ini_path << "\n";
         return false;
     }
     return true;

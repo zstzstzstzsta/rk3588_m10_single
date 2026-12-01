@@ -275,17 +275,27 @@ bool applyNetworkConfig(bool is_dhcp,
     }
 
     {
-        std::ofstream ofs(tmp_file);
-        if (!ofs.is_open()) {
+        const std::string content = oss.str();
+        const int fd = ::open(tmp_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
             err_msg = "Cannot open file for writing: " + tmp_file;
             return false;
         }
-        ofs << oss.str();
-        ofs.flush();
-        if (!ofs.good()) {
-            err_msg = "Failed to write network config to " + tmp_file;
-            return false;
+        size_t written = 0;
+        while (written < content.size()) {
+            const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+            if (n > 0) {
+                written += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                ::close(fd);
+                err_msg = "Failed to write network config to " + tmp_file;
+                return false;
+            }
         }
+        ::fsync(fd);
+        ::close(fd);
     }
 
     if (::rename(tmp_file.c_str(), target_file.c_str()) != 0) {
@@ -305,6 +315,15 @@ bool applyNetworkConfig(bool is_dhcp,
         } else {
             err_msg = "Failed to rename tmp file to " + target_file + ": " + std::strerror(errno);
             return false;
+        }
+    }
+
+    if (last_slash != std::string::npos) {
+        const std::string parent_dir = target_file.substr(0, last_slash);
+        const int dfd = ::open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            ::fsync(dfd);
+            ::close(dfd);
         }
     }
 
@@ -606,6 +625,26 @@ void AfHttpServer::registerRoutes() {
 
         int applied_cx = cx, applied_cy = cy, applied_sz = size;
         if (pipeline_) pipeline_->getRoi(applied_cx, applied_cy, applied_sz);
+        {
+            M10ServerConfig srv_snap;
+            HillClimbingConfig af_snap;
+            {
+                std::lock_guard<std::mutex> lock(cfg_mutex_);
+                if (pipeline_) {
+                    srv_cfg_ = pipeline_->getServerConfig();
+                    af_cfg_ = pipeline_->getAfConfig();
+                }
+                srv_cfg_.roi_cx = applied_cx;
+                srv_cfg_.roi_cy = applied_cy;
+                srv_cfg_.roi_size = applied_sz;
+                srv_snap = srv_cfg_;
+                af_snap = af_cfg_;
+            }
+            if (pipeline_) pipeline_->updateServerConfig(srv_snap);
+            if (!srv_snap.config_file_path.empty()) {
+                M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+            }
+        }
         return HttpResponse::json({
             {"ok", true},
             {"roi_cx", applied_cx},
@@ -647,6 +686,9 @@ void AfHttpServer::registerRoutes() {
         }
         if (pipeline_) pipeline_->cafService().notifyManualFocus();
         const int cur_step = motor_->getCurrentStep();
+        if (pipeline_) {
+            pipeline_->persistFocusAndZoomState(pipeline_->getCurrentZoom(), cur_step);
+        }
         Log::get("Motor")->info("Manual step delta={} -> focus_step={}", delta, cur_step);
         return HttpResponse::json({{"ok", true}, {"focus_step", cur_step}});
     });
@@ -666,6 +708,9 @@ void AfHttpServer::registerRoutes() {
         }
         if (pipeline_) pipeline_->cafService().notifyManualFocus();
         const int cur_step = motor_->getCurrentStep();
+        if (pipeline_) {
+            pipeline_->persistFocusAndZoomState(pipeline_->getCurrentZoom(), cur_step);
+        }
         Log::get("Motor")->info("Absolute focus moveTo target={} -> focus_step={}", step, cur_step);
         return HttpResponse::json({{"ok", true}, {"focus_step", cur_step}});
     };
@@ -772,6 +817,22 @@ void AfHttpServer::registerRoutes() {
 
     router_.addRoute("POST", "/api/af/caf/toggle", [this](const HttpRequest &) {
         const bool en = pipeline_ ? pipeline_->cafService().toggle() : false;
+        M10ServerConfig srv_snap;
+        HillClimbingConfig af_snap;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            if (pipeline_) {
+                srv_cfg_ = pipeline_->getServerConfig();
+                af_cfg_ = pipeline_->getAfConfig();
+            }
+            af_cfg_.caf_enabled = en;
+            srv_snap = srv_cfg_;
+            af_snap = af_cfg_;
+        }
+        if (pipeline_) pipeline_->updateAfConfig(af_snap);
+        if (!srv_snap.config_file_path.empty()) {
+            M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+        }
         return HttpResponse::json({{"ok", true}, {"caf_enabled", en}});
     });
 
@@ -779,6 +840,22 @@ void AfHttpServer::registerRoutes() {
         nlohmann::json body = req.parseJsonBody();
         const bool en = body.value("enabled", true);
         if (pipeline_) pipeline_->cafService().setEnabled(en);
+        M10ServerConfig srv_snap;
+        HillClimbingConfig af_snap;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            if (pipeline_) {
+                srv_cfg_ = pipeline_->getServerConfig();
+                af_cfg_ = pipeline_->getAfConfig();
+            }
+            af_cfg_.caf_enabled = en;
+            srv_snap = srv_cfg_;
+            af_snap = af_cfg_;
+        }
+        if (pipeline_) pipeline_->updateAfConfig(af_snap);
+        if (!srv_snap.config_file_path.empty()) {
+            M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+        }
         return HttpResponse::json({{"ok", true}, {"caf_enabled", en}});
     });
 
@@ -794,17 +871,45 @@ void AfHttpServer::registerRoutes() {
         nlohmann::json body = req.parseJsonBody();
         const bool en = body.value("enabled", true);
         if (pipeline_) pipeline_->setParfocalTrackEnabled(en);
+        M10ServerConfig srv_snap;
+        HillClimbingConfig af_snap;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            if (pipeline_) {
+                srv_cfg_ = pipeline_->getServerConfig();
+                af_cfg_ = pipeline_->getAfConfig();
+            }
+            srv_cfg_.parfocal_track = en;
+            srv_snap = srv_cfg_;
+            af_snap = af_cfg_;
+        }
+        if (!srv_snap.config_file_path.empty()) {
+            M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+        }
         return HttpResponse::json({{"ok", true}, {"parfocal_track", en}});
     });
 
     router_.addRoute("POST", "/api/af/backlash", [this](const HttpRequest &req) {
         nlohmann::json body = req.parseJsonBody();
         const int steps = std::max(0, body.value("steps", 0));
-        std::lock_guard<std::mutex> lock(cfg_mutex_);
-        af_cfg_.backlash_steps = steps;
-        srv_cfg_.backlash_steps = steps;
+        M10ServerConfig srv_snap;
+        HillClimbingConfig af_snap;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            if (pipeline_) {
+                srv_cfg_ = pipeline_->getServerConfig();
+                af_cfg_ = pipeline_->getAfConfig();
+            }
+            af_cfg_.backlash_steps = steps;
+            srv_cfg_.backlash_steps = steps;
+            srv_snap = srv_cfg_;
+            af_snap = af_cfg_;
+        }
         if (motor_) motor_->setBacklashSteps(steps);
-        if (pipeline_) pipeline_->updateAfConfig(af_cfg_);
+        if (pipeline_) pipeline_->updateAfConfig(af_snap);
+        if (!srv_snap.config_file_path.empty()) {
+            M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+        }
         return HttpResponse::json({{"ok", true}, {"backlash_steps", steps}});
     });
 

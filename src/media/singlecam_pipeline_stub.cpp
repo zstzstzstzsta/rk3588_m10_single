@@ -32,8 +32,9 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
     roi_cx_ = std::clamp(srv_cfg.roi_cx, 0, srv_cfg.camera_width);
     roi_cy_ = std::clamp(srv_cfg.roi_cy, 0, srv_cfg.camera_height);
     roi_size_ = std::clamp(srv_cfg.roi_size, 32, std::min(srv_cfg.camera_width, srv_cfg.camera_height));
-    current_zoom_mag_.store(srv_cfg.min_zoom_mag);
-    target_zoom_mag_.store(srv_cfg.min_zoom_mag);
+    parfocal_track_enabled_.store(srv_cfg.parfocal_track);
+    current_zoom_mag_.store(srv_cfg.last_zoom_mag);
+    target_zoom_mag_.store(srv_cfg.last_zoom_mag);
     if (stats_provider_) {
         stats_provider_->setRoi(roi_cx_, roi_cy_, roi_size_);
     }
@@ -50,10 +51,17 @@ void SingleCamPipelineManager::stop() {
     running_.store(false);
 }
 
-bool SingleCamPipelineManager::triggerHome() {
+bool SingleCamPipelineManager::triggerHome(bool restore_saved) {
     home_state_.store(static_cast<int>(HomeState::READY));
-    current_zoom_mag_.store(1.00f);
-    target_zoom_mag_.store(1.00f);
+    if (restore_saved) {
+        const M10ServerConfig cfg = getServerConfig();
+        current_zoom_mag_.store(cfg.last_zoom_mag);
+        target_zoom_mag_.store(cfg.last_zoom_mag);
+    } else {
+        current_zoom_mag_.store(1.00f);
+        target_zoom_mag_.store(1.00f);
+        persistFocusAndZoomState(1.00f, -715);
+    }
     return true;
 }
 
@@ -202,6 +210,27 @@ void SingleCamPipelineManager::setRoiAeSync(bool enabled) {
 bool SingleCamPipelineManager::isRoiAeSyncEnabled() const {
     std::lock_guard<std::mutex> lock(cfg_mutex_);
     return srv_cfg_.roi_ae_sync;
+}
+
+void SingleCamPipelineManager::setParfocalTrackEnabled(bool enabled) {
+    parfocal_track_enabled_.store(enabled);
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    srv_cfg_.parfocal_track = enabled;
+}
+
+void SingleCamPipelineManager::persistFocusAndZoomState(float zoom_mag, int focus_step) {
+    M10ServerConfig srv_snap;
+    HillClimbingConfig af_snap;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_.last_zoom_mag = std::clamp(zoom_mag, srv_cfg_.min_zoom_mag, srv_cfg_.max_zoom_mag);
+        srv_cfg_.last_focus_step = std::clamp(focus_step, srv_cfg_.min_focus_step, srv_cfg_.max_focus_step);
+        srv_snap = srv_cfg_;
+        af_snap = af_cfg_;
+    }
+    if (!srv_snap.config_file_path.empty()) {
+        M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+    }
 }
 
 } // namespace af

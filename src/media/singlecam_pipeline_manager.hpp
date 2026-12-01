@@ -81,7 +81,7 @@ public:
     // Homing status
     HomeState getHomeState() const { return static_cast<HomeState>(home_state_.load()); }
     std::string getHomeStateName() const;
-    bool triggerHome();
+    bool triggerHome(bool restore_saved = false);
 
     // Preview MJPEG & Snapshot
     void registerMjpegCallback(MjpegCallback cb);
@@ -103,8 +103,9 @@ public:
     void setRoiAeSync(bool enabled);
     bool isRoiAeSyncEnabled() const;
 
-    void setParfocalTrackEnabled(bool enabled) { parfocal_track_enabled_.store(enabled); }
+    void setParfocalTrackEnabled(bool enabled);
     bool isParfocalTrackEnabled() const { return parfocal_track_enabled_.load(); }
+    void persistFocusAndZoomState(float zoom_mag, int focus_step);
 
     uint64_t getFrameCount() const { return frame_count_.load(); }
     double getCaptureFps() const { return capture_fps_.load(); }
@@ -113,7 +114,7 @@ private:
     void captureLoop();
     void jpegWorkerLoop();
     void motorWorkerLoop();
-    void runHomeSequence();
+    void runHomeSequence(bool restore_saved);
     void spawnAfThreadLocked(bool force_global, bool post_zoom_fast);
     void runAfTask(bool force_global, bool post_zoom_fast);
 

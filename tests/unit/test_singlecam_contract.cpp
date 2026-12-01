@@ -53,6 +53,9 @@ int main() {
     assert(srv_cfg.rtsp_width == 4000);
     assert(srv_cfg.rtsp_height == 3000);
     assert(srv_cfg.roi_ae_sync == true);
+    assert(srv_cfg.parfocal_track == true);
+    assert(std::fabs(srv_cfg.last_zoom_mag - 1.00f) < 0.01f);
+    assert(srv_cfg.last_focus_step == -715);
     assert(af_cfg.zoom_focus_map_enabled == true);
     assert(af_cfg.zoom_focus_formula_enabled == true);
     assert(af_cfg.zoom_focus_ranges.size() == 15);
@@ -347,6 +350,36 @@ int main() {
         cfg_get.path = "/api/af/config";
         auto cj = nlohmann::json::parse(server.dispatchRequestForTest(cfg_get).body);
         assert(cj["roi_ae_sync"] == false);
+
+        // Verify ROI, CAF, parfocal_track persist to runtime_tmp_ini
+        HttpRequest roi_req;
+        roi_req.method = "POST";
+        roi_req.path = "/api/af/roi";
+        roi_req.body = R"({"cx":1600,"cy":1200,"size":640})";
+        assert(server.dispatchRequestForTest(roi_req).status_code == 200);
+
+        HttpRequest track_req;
+        track_req.method = "POST";
+        track_req.path = "/api/af/track";
+        track_req.body = R"({"enabled":false})";
+        assert(server.dispatchRequestForTest(track_req).status_code == 200);
+
+        HttpRequest caf_req;
+        caf_req.method = "POST";
+        caf_req.path = "/api/af/caf/enable";
+        caf_req.body = R"({"enabled":false})";
+        assert(server.dispatchRequestForTest(caf_req).status_code == 200);
+
+        pipeline.persistFocusAndZoomState(2.50f, 120);
+
+        HillClimbingConfig reloaded_af;
+        M10ServerConfig reloaded_srv;
+        assert(M10ConfigLoader::loadFromFile(runtime_tmp_ini, reloaded_af, reloaded_srv));
+        assert(reloaded_srv.roi_cx == 1600 && reloaded_srv.roi_cy == 1200 && reloaded_srv.roi_size == 640);
+        assert(reloaded_srv.parfocal_track == false);
+        assert(reloaded_af.caf_enabled == false);
+        assert(std::fabs(reloaded_srv.last_zoom_mag - 2.50f) < 0.01f);
+        assert(reloaded_srv.last_focus_step == 120);
     }
 
     std::remove(runtime_tmp_ini.c_str());
