@@ -27,7 +27,7 @@ function createHarness(fetchImpl) {
     };
     const elements = {
         roiCanvas,
-        roiSyncStatus: { className: '', innerText: '' },
+        roiSyncStatus: { className: '', innerText: '', style: {} },
         roiCoordsDisplay: { innerText: '' },
         roiSizeInput: { value: '512' },
         valRoiSizeSidebar: { innerText: '' }
