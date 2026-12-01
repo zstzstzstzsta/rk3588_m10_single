@@ -47,6 +47,9 @@
             state.cafState = d.caf_state || 'OFF';
             state.homeState = d.home_state || 'idle';
 
+            if (elements.viewerTitle && d.preview_w && d.preview_h) {
+                elements.viewerTitle.innerText = `4:3 实时预览 (${d.preview_w}×${d.preview_h}) & ${state.frameW}×${state.frameH} 1:1 ROI`;
+            }
             if (elements.valFrameSize) elements.valFrameSize.innerText = `${state.frameW}×${state.frameH}`;
             if (elements.valZoom) elements.valZoom.innerText = `${Number(state.zoomMag).toFixed(2)}X`;
             if (elements.valFocusStep) elements.valFocusStep.innerText = String(state.currentStep);
@@ -141,6 +144,18 @@
     if (elements.btnSnapshotFull) {
         elements.btnSnapshotFull.addEventListener('click', () => {
             window.open('/api/af/snapshot?fullres=1', '_blank');
+        });
+    }
+
+    if (elements.liveStream) {
+        let mjpegRetryTimer = null;
+        elements.liveStream.addEventListener('error', () => {
+            if (mjpegRetryTimer) return;
+            addLog('STREAM', state.currentStep, state.liveFv, 'MJPEG disconnected, reconnecting in 1.5s...');
+            mjpegRetryTimer = setTimeout(() => {
+                mjpegRetryTimer = null;
+                elements.liveStream.src = `/api/live/mjpeg?t=${Date.now()}`;
+            }, 1500);
         });
     }
 

@@ -109,8 +109,8 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     server_cfg.iq_dir = iniparser_getstring(ini, "camera:iq_dir", server_cfg.iq_dir.c_str());
     server_cfg.camera_width = std::max(64, iniparser_getint(ini, "camera:width", 4000));
     server_cfg.camera_height = std::max(64, iniparser_getint(ini, "camera:height", 3000));
-    server_cfg.preview_width = std::max(0, iniparser_getint(ini, "camera:preview_width", 1280));
-    server_cfg.preview_height = std::max(0, iniparser_getint(ini, "camera:preview_height", 960));
+    server_cfg.preview_width = std::max(0, iniparser_getint(ini, "camera:preview_width", 960));
+    server_cfg.preview_height = std::max(0, iniparser_getint(ini, "camera:preview_height", 720));
     if (server_cfg.preview_width == 0) server_cfg.preview_width = server_cfg.camera_width;
     if (server_cfg.preview_height == 0) server_cfg.preview_height = server_cfg.camera_height;
     if ((server_cfg.preview_width % 16) != 0 || (server_cfg.preview_height % 16) != 0) {
@@ -145,7 +145,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
 
     server_cfg.rtsp_fps = std::clamp(iniparser_getint(ini, "server:rtsp_fps", 30), 1, 60);
     server_cfg.rtsp_gop = std::clamp(iniparser_getint(ini, "server:rtsp_gop", 30), 1, 300);
-    server_cfg.rtsp_bitrate_kbps = std::clamp(iniparser_getint(ini, "server:rtsp_bitrate_kbps", 24000), 2000, 150000);
+    server_cfg.rtsp_bitrate_kbps = std::clamp(iniparser_getint(ini, "server:rtsp_bitrate_kbps", 40000), 2000, 150000);
     server_cfg.rtsp_slice_split = (iniparser_getboolean(ini, "server:rtsp_slice_split", 1) != 0);
     server_cfg.rtsp_slice_size_kb = std::clamp(iniparser_getint(ini, "server:rtsp_slice_size_kb", 500), 64, 2048);
 

@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
@@ -118,6 +120,36 @@ bool AfHttpServer::sendAllNonBlock(int fd, const void *data, size_t len) {
     return true;
 }
 
+bool AfHttpServer::sendAllWithTimeout(int fd, const void *data, size_t len, int timeout_ms) {
+    const uint8_t *ptr = static_cast<const uint8_t *>(data);
+    size_t sent = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+    while (sent < len) {
+        ssize_t n = ::send(fd, ptr + sent, len - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            const int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            struct pollfd pfd {};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            if (::poll(&pfd, 1, std::max(1, rem_ms)) <= 0) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool AfHttpServer::sendAllReliable(int fd, const void *data, size_t len) {
     const uint8_t *ptr = static_cast<const uint8_t *>(data);
     size_t sent = 0;
@@ -150,13 +182,17 @@ void AfHttpServer::broadcastMjpegFrame(const std::vector<uint8_t> &jpeg_bytes) {
         << "Content-Length: " << jpeg_bytes.size() << "\r\n\r\n";
     const std::string header_str = hdr.str();
 
+    std::string frame_buf;
+    frame_buf.reserve(header_str.size() + jpeg_bytes.size() + 2);
+    frame_buf.append(header_str);
+    frame_buf.append(reinterpret_cast<const char *>(jpeg_bytes.data()), jpeg_bytes.size());
+    frame_buf.append("\r\n", 2);
+
     std::lock_guard<std::mutex> lock(mjpeg_clients_mutex_);
     auto it = mjpeg_clients_.begin();
     while (it != mjpeg_clients_.end()) {
         const int fd = *it;
-        if (!sendAllNonBlock(fd, header_str.data(), header_str.size()) ||
-            !sendAllNonBlock(fd, jpeg_bytes.data(), jpeg_bytes.size()) ||
-            !sendAllNonBlock(fd, "\r\n", 2)) {
+        if (!sendAllWithTimeout(fd, frame_buf.data(), frame_buf.size(), 150)) {
             ::close(fd);
             it = mjpeg_clients_.erase(it);
         } else {
@@ -664,12 +700,17 @@ void AfHttpServer::handleClient(int client_fd) {
 
     HttpRequest req = AfHttpRouter::parseRequest(raw);
     if (req.method == "GET" && req.path == "/api/live/mjpeg") {
+        int nodelay = 1;
+        ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        int sndbuf = 512 * 1024;
+        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+
         const char *hdr =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: multipart/x-mixed-replace; boundary=mjpegboundary\r\n"
             "Cache-Control: no-cache\r\n"
             "Connection: close\r\n\r\n";
-        if (!sendAllReliable(client_fd, hdr, std::strlen(hdr))) {
+        if (!sendAllWithTimeout(client_fd, hdr, std::strlen(hdr), 150)) {
             ::close(client_fd);
             return;
         }

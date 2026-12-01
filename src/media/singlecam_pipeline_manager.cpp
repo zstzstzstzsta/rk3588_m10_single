@@ -607,6 +607,7 @@ void SingleCamPipelineManager::captureLoop() {
     VI_stream_context_t *vi = static_cast<VI_stream_context_t *>(vi_ctx_);
     uint64_t fps_frames = 0;
     auto fps_t0 = std::chrono::steady_clock::now();
+    auto last_mjpeg_push = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
 
     while (running_.load()) {
         VI_buffer_t *buf = drainLatestV4l2Buf(vi);
@@ -631,8 +632,10 @@ void SingleCamPipelineManager::captureLoop() {
             want_fullres = snap_fullres_;
         }
 
-        const bool need_mjpeg = (mjpeg_client_count_.load() > 0);
-        if ((need_mjpeg || need_snap) && jpeg_hw_) {
+        const auto now_cap = std::chrono::steady_clock::now();
+        const bool mjpeg_due = (mjpeg_client_count_.load() > 0) &&
+                               (std::chrono::duration_cast<std::chrono::milliseconds>(now_cap - last_mjpeg_push).count() >= 66);
+        if ((mjpeg_due || need_snap) && jpeg_hw_) {
             std::unique_lock<std::mutex> mlock(jpeg_mailbox_mutex_, std::try_to_lock);
             if (mlock.owns_lock()) {
                 const bool use_fullres = need_snap && want_fullres;
@@ -650,6 +653,9 @@ void SingleCamPipelineManager::captureLoop() {
                                    ? imcopy(src, dst)
                                    : imresize(src, dst);
                 if (st == IM_STATUS_SUCCESS) {
+                    if (!use_fullres && mjpeg_due) {
+                        last_mjpeg_push = now_cap;
+                    }
                     jpeg_mailbox_fullres_ = use_fullres;
                     jpeg_mailbox_ready_ = true;
                     mlock.unlock();

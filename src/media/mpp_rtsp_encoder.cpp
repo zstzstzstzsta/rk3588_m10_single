@@ -246,15 +246,21 @@ bool MppRtspEncoder::initEncoder() {
         free_slots_.push_back(static_cast<int>(i));
     }
 
+    std::vector<uint8_t> hdr_buf(4096, 0);
     MppPacket extra_pkt = nullptr;
-    ret = mpp_mpi_->control(mpp_ctx_, MPP_ENC_GET_EXTRA_INFO, &extra_pkt);
-    if (ret == MPP_OK && extra_pkt) {
-        const size_t extra_len = mpp_packet_get_length(extra_pkt);
-        if (extra_len > 0) {
-            header_cache_.resize(extra_len);
-            std::memcpy(header_cache_.data(), mpp_packet_get_pos(extra_pkt), extra_len);
-            std::cout << "[MPP_RTSP] Header (" << cfg_.codec << ") cached: " << extra_len << " bytes\n";
+    if (mpp_packet_init(&extra_pkt, hdr_buf.data(), hdr_buf.size()) == MPP_OK && extra_pkt) {
+        mpp_packet_set_length(extra_pkt, 0);
+        ret = mpp_mpi_->control(mpp_ctx_, MPP_ENC_GET_HDR_SYNC, extra_pkt);
+        if (ret == MPP_OK) {
+            const size_t extra_len = mpp_packet_get_length(extra_pkt);
+            if (extra_len > 0) {
+                const uint8_t *p = static_cast<const uint8_t *>(mpp_packet_get_pos(extra_pkt));
+                header_cache_.assign(p, p + extra_len);
+                std::cout << "[MPP_RTSP] Header (" << cfg_.codec << ") cached via GET_HDR_SYNC: "
+                          << extra_len << " bytes\n";
+            }
         }
+        mpp_packet_deinit(&extra_pkt);
     }
 
     {

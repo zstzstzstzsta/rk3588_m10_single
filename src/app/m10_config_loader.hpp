@@ -29,7 +29,7 @@ struct M10ServerConfig {
     std::string rtsp_rc_mode{"cbr"};
     int rtsp_fps{30};
     int rtsp_gop{30};
-    int rtsp_bitrate_kbps{24000};
+    int rtsp_bitrate_kbps{40000};
     bool rtsp_slice_split{true};
     int rtsp_slice_size_kb{500};
 
@@ -49,8 +49,8 @@ struct M10ServerConfig {
     std::string iq_dir{""};
     int camera_width{4000};
     int camera_height{3000};
-    int preview_width{1280};
-    int preview_height{960};
+    int preview_width{960};
+    int preview_height{720};
     int jpeg_quality{75};
 
     // ISP RAWAF IPC

@@ -41,6 +41,7 @@ private:
     void acceptLoop();
     void handleClient(int client_fd);
     static bool sendAllNonBlock(int fd, const void *data, size_t len);
+    static bool sendAllWithTimeout(int fd, const void *data, size_t len, int timeout_ms);
     static bool sendAllReliable(int fd, const void *data, size_t len);
     std::string buildRtspUrl(const HttpRequest &req) const;
     HttpResponse serveStaticFile(const std::string &rel_path) const;

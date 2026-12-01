@@ -74,7 +74,10 @@ body {
 .roi-viewport-wrapper {
     position: relative;
     width: 100%;
+    max-height: calc(100vh - 190px);
+    max-width: calc((100vh - 190px) * 4 / 3);
     aspect-ratio: 4 / 3;
+    margin: 0 auto;
     background: #000;
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -83,12 +86,15 @@ body {
 .roi-viewport-wrapper img,
 .roi-viewport-wrapper canvas {
     position: absolute;
-    inset: 0;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
     width: 100%;
     height: 100%;
+    object-fit: fill;
     display: block;
 }
-.roi-viewport-wrapper img { object-fit: fill; }
 .roi-viewport-wrapper canvas { cursor: crosshair; }
 
 .telemetry-bar {

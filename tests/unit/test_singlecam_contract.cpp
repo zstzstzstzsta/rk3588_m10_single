@@ -32,8 +32,8 @@ int main() {
 
     assert(srv_cfg.camera_width == 4000);
     assert(srv_cfg.camera_height == 3000);
-    assert(srv_cfg.preview_width == 1280);
-    assert(srv_cfg.preview_height == 960);
+    assert(srv_cfg.preview_width == 960);
+    assert(srv_cfg.preview_height == 720);
     assert(srv_cfg.roi_cx == 2000);
     assert(srv_cfg.roi_cy == 1500);
     assert(srv_cfg.roi_size == 512);
@@ -96,8 +96,8 @@ int main() {
         assert(j["digital_zoom_enabled"] == false);
         assert(j["frame_w"] == 4000);
         assert(j["frame_h"] == 3000);
-        assert(j["preview_w"] == 1280);
-        assert(j["preview_h"] == 960);
+        assert(j["preview_w"] == 960);
+        assert(j["preview_h"] == 720);
         assert(j["rtsp_url"] == "rtsp://192.168.1.50:554/live/0");
     }
 

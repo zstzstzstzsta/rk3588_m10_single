@@ -22,7 +22,7 @@
     const ids = [
         'badgeHome', 'badgeAf', 'badgeCaf', 'roiSyncStatus',
         'roiCoordsDisplay', 'btnToggleGrid', 'btnSnapshot', 'btnSnapshotFull',
-        'liveStream', 'roiCanvas', 'valFrameSize', 'valZoom', 'valFocusStep',
+        'viewerTitle', 'liveStream', 'roiCanvas', 'valFrameSize', 'valZoom', 'valFocusStep',
         'valFv', 'valRtspUrl', 'zoomSlider', 'zoomSliderVal',
         'chkParfocalTrack', 'chkCaf', 'backlashInput', 'btnApplyBacklash',
         'btnTriggerAf', 'btnAbortAf', 'btnHome', 'roiSizeInput',
