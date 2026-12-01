@@ -135,9 +135,14 @@ CafTickInput CafService::sampleTickInput() {
         const AfState prev_state = last_engine_state_.exchange(cur_state);
         if (cur_state != prev_state) {
             const float engine_best_fv = best_fv_ ? best_fv_() : 0.0f;
-            const float lock_fv = (cur_state == AfState::FOCUSED && engine_best_fv > 0.0f)
-                                      ? engine_best_fv
-                                      : (s.valid ? s.fv : engine_best_fv);
+            float lock_fv = s.valid ? s.fv : engine_best_fv;
+            if (cur_state == AfState::FOCUSED) {
+                if (s.valid && s.fv > 0.0f && engine_best_fv > 0.0f) {
+                    lock_fv = std::min(engine_best_fv, s.fv);
+                } else if (engine_best_fv > 0.0f) {
+                    lock_fv = engine_best_fv;
+                }
+            }
             AfStateContext ctx;
             ctx.live_fv = s.valid ? s.fv : lock_fv;
             ctx.live_texture_std = s.texture_std;

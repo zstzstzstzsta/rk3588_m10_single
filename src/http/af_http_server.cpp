@@ -863,7 +863,10 @@ void AfHttpServer::registerRoutes() {
         return HttpResponse::json({
             {"ok", true},
             {"enabled", pipeline_ ? pipeline_->cafService().isEnabled() : false},
-            {"state", pipeline_ ? pipeline_->cafService().getState() : "OFF"}
+            {"state", pipeline_ ? pipeline_->cafService().getState() : "OFF"},
+            {"baseline_fv", pipeline_ ? pipeline_->cafService().getBaselineFv() : 0.0f},
+            {"f6_retries", pipeline_ ? pipeline_->cafService().getF6Retries() : 0},
+            {"cooldown_remain_sec", pipeline_ ? pipeline_->cafService().getCooldownRemainSec() : 0.0f}
         });
     });
 

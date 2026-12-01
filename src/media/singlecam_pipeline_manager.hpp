@@ -160,6 +160,7 @@ private:
     std::atomic<bool> post_zoom_af_pending_{false};
     std::atomic<bool> af_busy_{false};
     std::atomic<bool> af_abort_req_{false};
+    std::atomic<bool> needs_global_sweep_{false};
     std::atomic<float> last_best_fv_{0.0f};
 
     std::mutex zoom_mutex_;

@@ -145,8 +145,13 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
             return s;
         },
         [this]() { return getAfConfig(); },
-        [this]() { return triggerAf(false); },
-        []() {},
+        [this]() {
+            const bool force_global = needs_global_sweep_.exchange(false, std::memory_order_acq_rel);
+            return triggerAf(force_global);
+        },
+        [this]() {
+            if (af_engine_) af_engine_->invalidateCoarsePrior();
+        },
         [this]() { return af_busy_.load() || zooming_.load() || post_zoom_af_pending_.load(); },
         [this]() { return getAfState(); },
         [this]() { return af_engine_ ? af_engine_->isLastSearchGlobal() : false; },
@@ -157,6 +162,7 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
     caf_service_.setZoomAnimatingCheck([this]() { return zooming_.load() || post_zoom_af_pending_.load(); });
     caf_service_.setZoomMagGetter([this]() { return current_zoom_mag_.load(); });
     caf_service_.setBestFvGetter([this]() { return last_best_fv_.load(); });
+    caf_service_.setForceGlobalSweep([this]() { needs_global_sweep_.store(true, std::memory_order_release); });
     caf_service_.setEnabled(af_cfg.caf_enabled);
 
     return true;
@@ -228,14 +234,6 @@ bool SingleCamPipelineManager::start() {
         return false;
     }
 
-    RkaiqAfAdapter::configureHardwareAfStats(aiq_ctx_,
-                                            static_cast<uint16_t>(cfg.camera_width),
-                                            static_cast<uint16_t>(cfg.camera_height));
-    if (stats_provider_) {
-        stats_provider_->attachAiqContext(aiq_ctx_);
-    }
-    setRoi(roi_cx_, roi_cy_, roi_size_);
-
     // V4L2 4000x3000 NV12 stream
     VI_stream_context_t *vi = VI_stream_init(
         cfg.camera_device.c_str(), cfg.camera_width, cfg.camera_height, V4L2_PIX_FMT_NV12, true);
@@ -255,6 +253,14 @@ bool SingleCamPipelineManager::start() {
         return false;
     }
     vi_ctx_ = vi;
+
+    RkaiqAfAdapter::configureHardwareAfStats(aiq_ctx_,
+                                            static_cast<uint16_t>(cfg.camera_width),
+                                            static_cast<uint16_t>(cfg.camera_height));
+    if (stats_provider_) {
+        stats_provider_->attachAiqContext(aiq_ctx_);
+    }
+    setRoi(roi_cx_, roi_cy_, roi_size_);
 
     media::MppRtspConfig rtsp_cfg;
     rtsp_cfg.width = (cfg.rtsp_width > 0) ? cfg.rtsp_width : cfg.camera_width;

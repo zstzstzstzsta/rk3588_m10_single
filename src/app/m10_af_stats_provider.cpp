@@ -50,6 +50,8 @@ void M10AfStatsProvider::init(const HillClimbingConfig &af_cfg,
     cfg_.frame_h = server_cfg.camera_height;
     cfg_.isp_timeout_ms = server_cfg.isp_timeout_ms;
     cfg_.live_poll_ms = server_cfg.live_poll_ms;
+    has_last_sampled_step_.store(false, std::memory_order_release);
+    last_sampled_step_.store(-1, std::memory_order_release);
 
     EffectiveRoi roi = effectiveRoi(cfg_, cfg_.frame_w, cfg_.frame_h);
     std::lock_guard<std::mutex> snap_lock(snapshot_mutex_);
@@ -122,10 +124,22 @@ bool M10AfStatsProvider::evaluateIsp(const Config &cfg,
     rk_aiq_sys_ctx_t *aiq_ctx = aiq_ctx_getter_ ? aiq_ctx_getter_() : aiq_ctx_.load();
     if (aiq_ctx) {
         // In-process ISP owner mode (M14 alignment)
-        int skip = af_mode ? std::max(0, cfg.skip_frames) : 0;
-        out_stats = RkaiqAfAdapter::getSyncedIspStats(aiq_ctx, 0, cfg.isp_timeout_ms, skip);
-        if (out_stats.valid) {
-            return true;
+        const int max_attempts = af_mode ? 4 : 1;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(std::max(1, cfg.isp_timeout_ms));
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            const auto now = std::chrono::steady_clock::now();
+            const int remaining_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (attempt > 0 && remaining_ms <= 0) {
+                break;
+            }
+            const int skip = (af_mode && attempt == 0) ? std::max(0, cfg.skip_frames) : 0;
+            const int wait_ms = (attempt == 0) ? cfg.isp_timeout_ms : remaining_ms;
+            out_stats = RkaiqAfAdapter::getSyncedIspStats(aiq_ctx, 0, wait_ms, skip);
+            if (out_stats.valid) {
+                return true;
+            }
         }
         error = "In-process RKAIQ getSyncedIspStats timeout or invalid stats";
         return false;
@@ -282,9 +296,11 @@ AfFrameStats M10AfStatsProvider::sample() {
     // anti-vibration policy that keeps the sampling instant off the motor ringing tail.
     int settle_ms = cfg.settle_ms;
     int skip_frames = cfg.skip_frames;
-    const int cur_step = current_step_cb_ ? current_step_cb_() : -1;
+    const bool has_cb = static_cast<bool>(current_step_cb_);
+    const int cur_step = has_cb ? current_step_cb_() : -1;
+    const bool had_prev = has_cb ? has_last_sampled_step_.exchange(true) : false;
     const int prev_step = last_sampled_step_.exchange(cur_step);
-    const int step_diff = (prev_step >= 0 && cur_step >= 0) ? std::abs(cur_step - prev_step) : 999;
+    const int step_diff = (has_cb && had_prev) ? std::abs(cur_step - prev_step) : 999;
     const int last_physical_delta = last_move_delta_cb_ ? last_move_delta_cb_() : 0;
     const int delta = std::max(step_diff, last_physical_delta);
 

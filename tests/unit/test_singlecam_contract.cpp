@@ -382,6 +382,44 @@ int main() {
         assert(reloaded_srv.last_focus_step == 120);
     }
 
+    // Verify GET /api/af/caf/status exposes baseline_fv, f6_retries, cooldown_remain_sec
+    {
+        HttpRequest caf_status_req;
+        caf_status_req.method = "GET";
+        caf_status_req.path = "/api/af/caf/status";
+        HttpResponse caf_status_resp = server.dispatchRequestForTest(caf_status_req);
+        assert(caf_status_resp.status_code == 200);
+        auto csj = nlohmann::json::parse(caf_status_resp.body);
+        assert(csj["ok"] == true);
+        assert(csj.contains("baseline_fv"));
+        assert(csj.contains("f6_retries"));
+        assert(csj.contains("cooldown_remain_sec"));
+    }
+
+    // Verify M10AfStatsProvider::sample() handles negative focus steps without false 999 delta
+    {
+        HillClimbingConfig neg_af_cfg = af_cfg;
+        neg_af_cfg.motor_settle_time_ms = 120;
+        neg_af_cfg.skip_frames = 2;
+        M10ServerConfig neg_srv_cfg = srv_cfg;
+        neg_srv_cfg.eval_source = AfEvalSource::CPU_TENENGRAD;
+
+        int cur_neg_step = -650;
+        M10AfStatsProvider neg_provider;
+        neg_provider.init(neg_af_cfg, neg_srv_cfg, nullptr);
+        neg_provider.setStepCallbacks([&]() { return cur_neg_step; }, []() { return 0; });
+
+        // First call seeds the step cache (step_diff = 999 => settles 120 ms).
+        (void)neg_provider.sample();
+
+        // Second call at the same negative step (-650) must compute step_diff == 0 (no 120 ms settle).
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)neg_provider.sample();
+        const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0).count();
+        assert(dt_ms < 60);
+    }
+
     std::remove(runtime_tmp_ini.c_str());
     RkaiqAfAdapter::setRoiWindowHookForTesting(nullptr);
     pipeline.stop();

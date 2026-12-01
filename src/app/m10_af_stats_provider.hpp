@@ -108,6 +108,7 @@ public:
     // Force the next sample() call to skip frames after a hardware ROI update,
     // preventing stale pre-ROI RAWAF readings when the focus motor has not moved (delta == 0).
     void invalidateStepCache() {
+        has_last_sampled_step_.store(false, std::memory_order_release);
         last_sampled_step_.store(-1, std::memory_order_release);
     }
 
@@ -175,6 +176,7 @@ private:
 
     std::function<int()> current_step_cb_;
     std::function<int()> last_move_delta_cb_;
+    std::atomic<bool> has_last_sampled_step_{false};
     std::atomic<int> last_sampled_step_{-1};
 
     std::function<void(float)> live_fv_cb_;
