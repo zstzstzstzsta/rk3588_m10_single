@@ -386,12 +386,38 @@
 
     if (elements.btnCopyRtspUrl) {
         elements.btnCopyRtspUrl.addEventListener('click', async () => {
-            const url = elements.rtspModalUrl ? elements.rtspModalUrl.textContent : '';
+            const url = elements.rtspModalUrl ? elements.rtspModalUrl.textContent.trim() : '';
             if (!url || url === '--') return;
-            try {
-                await navigator.clipboard.writeText(url);
+            let copied = false;
+            if (navigator.clipboard && window.isSecureContext) {
+                try {
+                    await navigator.clipboard.writeText(url);
+                    copied = true;
+                } catch (_) {
+                    copied = false;
+                }
+            }
+            if (!copied) {
+                const ta = document.createElement('textarea');
+                ta.value = url;
+                ta.setAttribute('readonly', '');
+                ta.style.position = 'fixed';
+                ta.style.top = '-9999px';
+                ta.style.left = '-9999px';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                ta.setSelectionRange(0, url.length);
+                try {
+                    copied = document.execCommand('copy');
+                } catch (_) {
+                    copied = false;
+                }
+                document.body.removeChild(ta);
+            }
+            if (copied) {
                 setModalMsg(elements.rtspModalMsg, 'RTSP 地址已复制到剪贴板', false);
-            } catch (_) {
+            } else {
                 setModalMsg(elements.rtspModalMsg, '复制失败，请手动选中复制', true);
             }
         });
