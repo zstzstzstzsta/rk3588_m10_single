@@ -5,12 +5,15 @@
 #include <rkdv_m10_lens/m10_zoom_tracking.hpp>
 
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <ifaddrs.h>
 #include <iomanip>
 #include <iostream>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sstream>
@@ -33,6 +36,46 @@ std::string mimeTypeForPath(const std::string &path) {
     if (ext == ".png") return "image/png";
     if (ext == ".svg") return "image/svg+xml";
     return "application/octet-stream";
+}
+
+std::string detectPrimaryIpv4() {
+    struct ifaddrs *ifaddr = nullptr;
+    if (::getifaddrs(&ifaddr) != 0 || !ifaddr) {
+        return "127.0.0.1";
+    }
+    std::string found = "127.0.0.1";
+    for (struct ifaddrs *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & IFF_LOOPBACK) || !(ifa->ifa_flags & IFF_UP)) continue;
+        char buf[INET_ADDRSTRLEN]{};
+        auto *sin = reinterpret_cast<struct sockaddr_in *>(ifa->ifa_addr);
+        if (::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+            found = buf;
+            break;
+        }
+    }
+    ::freeifaddrs(ifaddr);
+    return found;
+}
+
+size_t parseContentLength(const std::string &hdr_block) {
+    std::istringstream iss(hdr_block);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = line.substr(0, colon);
+        for (char &c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (key == "content-length") {
+            try {
+                return static_cast<size_t>(std::stoul(line.substr(colon + 1)));
+            } catch (...) {
+                return 0;
+            }
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -75,6 +118,29 @@ bool AfHttpServer::sendAllNonBlock(int fd, const void *data, size_t len) {
     return true;
 }
 
+bool AfHttpServer::sendAllReliable(int fd, const void *data, size_t len) {
+    const uint8_t *ptr = static_cast<const uint8_t *>(data);
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, ptr + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd {};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            if (::poll(&pfd, 1, 2000) <= 0) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 void AfHttpServer::broadcastMjpegFrame(const std::vector<uint8_t> &jpeg_bytes) {
     if (jpeg_bytes.empty()) return;
 
@@ -103,16 +169,27 @@ void AfHttpServer::broadcastMjpegFrame(const std::vector<uint8_t> &jpeg_bytes) {
 }
 
 std::string AfHttpServer::buildRtspUrl(const HttpRequest &req) const {
-    std::string host = "127.0.0.1";
-    auto it = req.headers.find("Host");
-    if (it == req.headers.end()) it = req.headers.find("host");
-    if (it != req.headers.end() && !it->second.empty()) {
-        host = it->second;
-        auto colon = host.find(':');
-        if (colon != std::string::npos) {
-            host = host.substr(0, colon);
+    std::string host;
+    for (const auto &kv : req.headers) {
+        std::string k = kv.first;
+        for (char &c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (k == "host" && !kv.second.empty()) {
+            host = kv.second;
+            break;
         }
     }
+    if (!host.empty()) {
+        if (host.front() == '[') {
+            auto rbr = host.find(']');
+            if (rbr != std::string::npos) host = host.substr(0, rbr + 1);
+        } else {
+            auto colon = host.find(':');
+            if (colon != std::string::npos) host = host.substr(0, colon);
+        }
+    } else {
+        host = detectPrimaryIpv4();
+    }
+
     std::ostringstream ss;
     ss << "rtsp://" << host << ":" << srv_cfg_.rtsp_port << srv_cfg_.rtsp_path;
     return ss.str();
@@ -263,8 +340,14 @@ void AfHttpServer::registerRoutes() {
     router_.addRoute("POST", "/api/af/step", [this](const HttpRequest &req) {
         nlohmann::json body = req.parseJsonBody();
         if (!body.contains("delta")) return HttpResponse::error(400, "Missing 'delta'");
+        if (pipeline_ && (pipeline_->isAfBusy() || pipeline_->isZooming())) {
+            return HttpResponse::error(409, "Motor busy with AF or optical zoom");
+        }
+        if (!motor_) return HttpResponse::error(409, "Motor unavailable");
+        MotionLeaseGuard lease(*motor_, "http_manual", 200);
+        if (!lease.acquired()) return HttpResponse::error(409, "Motor lease busy");
         const int delta = body["delta"].get<int>();
-        if (!motor_ || !motor_->stepBy(delta)) {
+        if (!motor_->stepBy(delta, false, "http_manual")) {
             return HttpResponse::error(409, "Motor step failed or not ready");
         }
         if (pipeline_) pipeline_->cafService().notifyManualFocus();
@@ -274,8 +357,14 @@ void AfHttpServer::registerRoutes() {
     auto handleMoveTo = [this](const HttpRequest &req) -> HttpResponse {
         nlohmann::json body = req.parseJsonBody();
         if (!body.contains("step")) return HttpResponse::error(400, "Missing 'step'");
+        if (pipeline_ && (pipeline_->isAfBusy() || pipeline_->isZooming())) {
+            return HttpResponse::error(409, "Motor busy with AF or optical zoom");
+        }
+        if (!motor_) return HttpResponse::error(409, "Motor unavailable");
+        MotionLeaseGuard lease(*motor_, "http_manual", 200);
+        if (!lease.acquired()) return HttpResponse::error(409, "Motor lease busy");
         const int step = body["step"].get<int>();
-        if (!motor_ || !motor_->moveTo(step)) {
+        if (!motor_->moveTo(step, false, "http_manual")) {
             return HttpResponse::error(409, "Motor moveTo failed or not ready");
         }
         if (pipeline_) pipeline_->cafService().notifyManualFocus();
@@ -334,7 +423,12 @@ void AfHttpServer::registerRoutes() {
             srv_cfg_.zoom_psum_max = std::clamp(body["zoom_psum_max"].get<int>(), 8, 36);
         }
         af_cfg_ = af;
-        if (pipeline_) pipeline_->updateAfConfig(af);
+        if (pipeline_) {
+            pipeline_->updateAfConfig(af);
+            pipeline_->updateServerConfig(srv_cfg_);
+        } else if (motor_ && motor_->isPositionValid()) {
+            motor_->setPsumMax(srv_cfg_.zoom_psum_max);
+        }
         M10ConfigLoader::saveToFile(srv_cfg_.config_file_path, af_cfg_, srv_cfg_);
         return HttpResponse::json({{"ok", true}});
     });
@@ -397,6 +491,7 @@ void AfHttpServer::registerRoutes() {
         std::lock_guard<std::mutex> lock(cfg_mutex_);
         af_cfg_.backlash_steps = steps;
         srv_cfg_.backlash_steps = steps;
+        if (motor_) motor_->setBacklashSteps(steps);
         if (pipeline_) pipeline_->updateAfConfig(af_cfg_);
         return HttpResponse::json({{"ok", true}, {"backlash_steps", steps}});
     });
@@ -411,8 +506,19 @@ void AfHttpServer::registerRoutes() {
         return HttpResponse::binary(bin, "image/jpeg", "Cache-Control: no-cache\r\n");
     });
 
-    router_.addRoute("GET", "/api/system/log", [](const HttpRequest &) {
-        return HttpResponse::json({{"ok", true}, {"lines", nlohmann::json::array()}});
+    router_.addRoute("GET", "/api/system/log", [](const HttpRequest &req) {
+        uint64_t since_id = 0;
+        size_t max_lines = 100;
+        try {
+            if (!req.getQuery("since_id", "").empty()) since_id = std::stoull(req.getQuery("since_id", "0"));
+            if (!req.getQuery("limit", "").empty()) max_lines = std::clamp<size_t>(std::stoul(req.getQuery("limit", "100")), 1, 512);
+        } catch (...) {}
+        Log::WebLogSnapshot snap = Log::webLogEntries(since_id, max_lines);
+        nlohmann::json lines = nlohmann::json::array();
+        for (const auto &e : snap.entries) {
+            lines.push_back({{"id", e.id}, {"level", e.level}, {"logger", e.logger}, {"line", e.line}});
+        }
+        return HttpResponse::json({{"ok", true}, {"latest_id", snap.latest_id}, {"lines", lines}});
     });
 
     router_.addRoute("GET", "/api/net/info", [this](const HttpRequest &req) {
@@ -427,6 +533,10 @@ void AfHttpServer::registerRoutes() {
     router_.addPrefixRoute("POST", "/api/af/dualcam", rejectDualcam);
     router_.addPrefixRoute("POST", "/api/af/handover", rejectDualcam);
     router_.addPrefixRoute("POST", "/api/af/digital_zoom", rejectDualcam);
+    router_.addRoute("POST", "/api/af/mode", rejectDualcam);
+    router_.addRoute("POST", "/api/af/stream/mode", rejectDualcam);
+    router_.addRoute("POST", "/api/af/zoom/mode", rejectDualcam);
+    router_.addRoute("POST", "/api/af/transition_mode", rejectDualcam);
 
     router_.addPrefixRoute("GET", "/", [this](const HttpRequest &req) {
         return serveStaticFile(req.path);
@@ -434,9 +544,11 @@ void AfHttpServer::registerRoutes() {
 }
 
 HttpResponse AfHttpServer::dispatchRequestForTest(const HttpRequest &req) {
-    HttpResponse resp;
-    router_.dispatch(req, resp);
-    return resp;
+    return [&]() {
+        HttpResponse resp;
+        router_.dispatch(req, resp);
+        return resp;
+    }();
 }
 
 bool AfHttpServer::start() {
@@ -476,6 +588,12 @@ void AfHttpServer::stop() {
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    {
+        std::unique_lock<std::mutex> lock(client_drain_mutex_);
+        client_drain_cv_.wait_for(lock, std::chrono::milliseconds(2500), [this]() {
+            return active_clients_.load() == 0;
+        });
+    }
     std::lock_guard<std::mutex> lock(mjpeg_clients_mutex_);
     for (int fd : mjpeg_clients_) {
         ::close(fd);
@@ -492,27 +610,66 @@ void AfHttpServer::acceptLoop() {
 
         int client_fd = ::accept(listen_fd_, nullptr, nullptr);
         if (client_fd < 0) continue;
-        std::thread(&AfHttpServer::handleClient, this, client_fd).detach();
+        active_clients_.fetch_add(1);
+        std::thread([this, client_fd]() {
+            handleClient(client_fd);
+            if (active_clients_.fetch_sub(1) == 1) {
+                client_drain_cv_.notify_all();
+            }
+        }).detach();
     }
 }
 
 void AfHttpServer::handleClient(int client_fd) {
-    char buf[8192];
-    ssize_t n = ::recv(client_fd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) {
+    constexpr size_t kMaxRequestBytes = 1024 * 1024;
+    std::string raw;
+    raw.reserve(4096);
+    size_t header_end = std::string::npos;
+    size_t sep_len = 0;
+    size_t content_length = 0;
+
+    while (raw.size() < kMaxRequestBytes) {
+        struct pollfd pfd {};
+        pfd.fd = client_fd;
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1, 2000) <= 0) {
+            break;
+        }
+        char buf[4096];
+        ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break;
+        }
+        raw.append(buf, static_cast<size_t>(n));
+        if (header_end == std::string::npos) {
+            header_end = raw.find("\r\n\r\n");
+            sep_len = 4;
+            if (header_end == std::string::npos) {
+                header_end = raw.find("\n\n");
+                sep_len = 2;
+            }
+            if (header_end != std::string::npos) {
+                content_length = parseContentLength(raw.substr(0, header_end));
+            }
+        }
+        if (header_end != std::string::npos && raw.size() >= header_end + sep_len + content_length) {
+            break;
+        }
+    }
+
+    if (raw.empty()) {
         ::close(client_fd);
         return;
     }
-    buf[n] = '\0';
 
-    HttpRequest req = AfHttpRouter::parseRequest(std::string(buf, static_cast<size_t>(n)));
+    HttpRequest req = AfHttpRouter::parseRequest(raw);
     if (req.method == "GET" && req.path == "/api/live/mjpeg") {
         const char *hdr =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: multipart/x-mixed-replace; boundary=mjpegboundary\r\n"
             "Cache-Control: no-cache\r\n"
             "Connection: close\r\n\r\n";
-        if (!sendAllNonBlock(client_fd, hdr, std::strlen(hdr))) {
+        if (!sendAllReliable(client_fd, hdr, std::strlen(hdr))) {
             ::close(client_fd);
             return;
         }
@@ -526,8 +683,8 @@ void AfHttpServer::handleClient(int client_fd) {
 
     HttpResponse resp;
     router_.dispatch(req, resp);
-    const std::string raw = resp.toString();
-    sendAllNonBlock(client_fd, raw.data(), raw.size());
+    const std::string resp_str = resp.toString();
+    sendAllReliable(client_fd, resp_str.data(), resp_str.size());
     ::close(client_fd);
 }
 

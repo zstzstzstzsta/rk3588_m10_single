@@ -37,6 +37,7 @@ int main(int argc, char *argv[]) {
     }
     rkdv::af::M10ConfigLoader::printConfig(af_cfg, srv_cfg);
 
+    rkdv::af::Log::init();
     rkdv::af::TelemetryLogger::getInstance().init(rkdv::af::kDefaultTelemetryCsvPath);
 
     std::signal(SIGINT, onSignal);
@@ -44,7 +45,14 @@ int main(int argc, char *argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
 
     rkdv::af::M10LensMotor motor;
+    motor.setTravelRange(af_cfg.min_step, af_cfg.max_step);
+    motor.setBacklashSteps(af_cfg.backlash_steps);
+    motor.setDistanceCurve(srv_cfg.distance_curve);
+
     rkdv::af::M10AfStatsProvider stats_provider;
+    stats_provider.setStepCallbacks(
+        [&motor]() { return motor.getCurrentStep(); },
+        [&motor]() { return motor.consumeLastMoveDelta(); });
     stats_provider.init(af_cfg, srv_cfg, nullptr);
     stats_provider.start();
 
@@ -72,5 +80,6 @@ int main(int argc, char *argv[]) {
     http_server.stop();
     pipeline.stop();
     stats_provider.stop();
+    rkdv::af::Log::shutdown();
     return 0;
 }

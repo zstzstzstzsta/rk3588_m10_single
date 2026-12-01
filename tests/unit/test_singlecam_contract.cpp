@@ -75,12 +75,11 @@ int main() {
 
     AfHttpServer server(srv_cfg, af_cfg, &motor, &stats_provider, &pipeline);
 
-    // GET /api/af/stats
+    // GET /api/af/stats via real AfHttpRouter::parseRequest (verifies Host header parsing -> rtsp_url)
     {
-        HttpRequest req;
-        req.method = "GET";
-        req.path = "/api/af/stats";
-        req.headers["Host"] = "192.168.1.50:8088";
+        HttpRequest req = AfHttpRouter::parseRequest(
+            "GET /api/af/stats HTTP/1.1\r\nHost: 192.168.1.50:8088\r\n\r\n");
+        assert(req.headers["host"] == "192.168.1.50:8088");
         HttpResponse resp = server.dispatchRequestForTest(req);
         assert(resp.status_code == 200);
         auto j = nlohmann::json::parse(resp.body);
@@ -92,6 +91,17 @@ int main() {
         assert(j["preview_w"] == 1280);
         assert(j["preview_h"] == 960);
         assert(j["rtsp_url"] == "rtsp://192.168.1.50:554/live/0");
+    }
+
+    // Legacy dualcam / mode routes rejected with 400
+    for (const char *path : {"/api/af/dualcam/mode", "/api/af/mode", "/api/af/stream/mode",
+                             "/api/af/zoom/mode", "/api/af/transition_mode"}) {
+        HttpRequest req;
+        req.method = "POST";
+        req.path = path;
+        req.body = R"({"mode": "HYBRID"})";
+        HttpResponse resp = server.dispatchRequestForTest(req);
+        assert(resp.status_code == 400);
     }
 
     // POST /api/af/zoom valid [1.00, 3.24] & out-of-range 400

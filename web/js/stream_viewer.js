@@ -52,7 +52,9 @@
         const x0 = state.roiCx * sx - boxW / 2;
         const y0 = state.roiCy * sy - boxH / 2;
 
-        ctx.strokeStyle = state.afState === 'searching' ? '#3b82f6' : '#22c55e';
+        const stUpper = String(state.afState || 'IDLE').toUpperCase();
+        const isSearching = stUpper !== 'IDLE' && stUpper !== 'FOCUSED' && stUpper !== 'FAILED' && stUpper !== 'ABORTED';
+        ctx.strokeStyle = isSearching ? '#3b82f6' : '#22c55e';
         ctx.lineWidth = 2;
         ctx.strokeRect(x0, y0, boxW, boxH);
 

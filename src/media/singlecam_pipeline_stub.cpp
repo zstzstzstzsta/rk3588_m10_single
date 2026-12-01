@@ -22,15 +22,18 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
                                     const HillClimbingConfig &af_cfg,
                                     M10LensMotor *motor,
                                     M10AfStatsProvider *stats_provider) {
-    srv_cfg_ = srv_cfg;
-    af_cfg_ = af_cfg;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_ = srv_cfg;
+        af_cfg_ = af_cfg;
+    }
     motor_ = motor;
     stats_provider_ = stats_provider;
-    roi_cx_ = std::clamp(srv_cfg_.roi_cx, 0, srv_cfg_.camera_width);
-    roi_cy_ = std::clamp(srv_cfg_.roi_cy, 0, srv_cfg_.camera_height);
-    roi_size_ = std::clamp(srv_cfg_.roi_size, 32, std::min(srv_cfg_.camera_width, srv_cfg_.camera_height));
-    current_zoom_mag_.store(srv_cfg_.min_zoom_mag);
-    target_zoom_mag_.store(srv_cfg_.min_zoom_mag);
+    roi_cx_ = std::clamp(srv_cfg.roi_cx, 0, srv_cfg.camera_width);
+    roi_cy_ = std::clamp(srv_cfg.roi_cy, 0, srv_cfg.camera_height);
+    roi_size_ = std::clamp(srv_cfg.roi_size, 32, std::min(srv_cfg.camera_width, srv_cfg.camera_height));
+    current_zoom_mag_.store(srv_cfg.min_zoom_mag);
+    target_zoom_mag_.store(srv_cfg.min_zoom_mag);
     if (stats_provider_) {
         stats_provider_->setRoi(roi_cx_, roi_cy_, roi_size_);
     }
@@ -65,7 +68,8 @@ std::string SingleCamPipelineManager::getHomeStateName() const {
 }
 
 bool SingleCamPipelineManager::setTargetZoom(float mag) {
-    if (!std::isfinite(mag) || mag < srv_cfg_.min_zoom_mag || mag > srv_cfg_.max_zoom_mag) {
+    const M10ServerConfig cfg = getServerConfig();
+    if (!std::isfinite(mag) || mag < cfg.min_zoom_mag || mag > cfg.max_zoom_mag) {
         return false;
     }
     target_zoom_mag_.store(mag);
@@ -74,8 +78,9 @@ bool SingleCamPipelineManager::setTargetZoom(float mag) {
 }
 
 bool SingleCamPipelineManager::setRoi(int cx, int cy, int size) {
-    const int w = srv_cfg_.camera_width;
-    const int h = srv_cfg_.camera_height;
+    const M10ServerConfig cfg = getServerConfig();
+    const int w = cfg.camera_width;
+    const int h = cfg.camera_height;
     const int clamped_size = clampEven(size, 32, std::min(w, h));
     const int half = clamped_size / 2;
     const int clamped_cx = std::clamp(cx, half, w - half);
@@ -138,9 +143,19 @@ void SingleCamPipelineManager::updateAfConfig(const HillClimbingConfig &af_cfg) 
     af_cfg_ = af_cfg;
 }
 
+void SingleCamPipelineManager::updateServerConfig(const M10ServerConfig &srv_cfg) {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    srv_cfg_ = srv_cfg;
+}
+
 HillClimbingConfig SingleCamPipelineManager::getAfConfig() const {
     std::lock_guard<std::mutex> lock(cfg_mutex_);
     return af_cfg_;
+}
+
+M10ServerConfig SingleCamPipelineManager::getServerConfig() const {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    return srv_cfg_;
 }
 
 } // namespace af

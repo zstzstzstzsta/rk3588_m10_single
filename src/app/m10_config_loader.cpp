@@ -106,6 +106,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     // [camera]
     server_cfg.camera_device = iniparser_getstring(ini, "camera:device", server_cfg.camera_device.c_str());
     server_cfg.sensor_name = iniparser_getstring(ini, "camera:sensor_name", server_cfg.sensor_name.c_str());
+    server_cfg.iq_dir = iniparser_getstring(ini, "camera:iq_dir", server_cfg.iq_dir.c_str());
     server_cfg.camera_width = std::max(64, iniparser_getint(ini, "camera:width", 4000));
     server_cfg.camera_height = std::max(64, iniparser_getint(ini, "camera:height", 3000));
     server_cfg.preview_width = std::max(0, iniparser_getint(ini, "camera:preview_width", 1280));
@@ -181,7 +182,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     // [isp]
     server_cfg.isp_socket = iniparser_getstring(ini, "isp:socket", "/tmp/UNIX.domain0");
     server_cfg.isp_timeout_ms = std::clamp(iniparser_getint(ini, "isp:timeout_ms", 400), 50, 5000);
-    server_cfg.isp_fallback_cpu = (iniparser_getboolean(ini, "isp:fallback_cpu", 1) != 0);
+    server_cfg.isp_fallback_cpu = (iniparser_getboolean(ini, "isp:fallback_cpu", 0) != 0);
 
     iniparser_freedict(ini);
     return true;

@@ -8,6 +8,7 @@
 #include <rkdv_m10_lens/m10_lens_motor.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -40,6 +41,7 @@ private:
     void acceptLoop();
     void handleClient(int client_fd);
     static bool sendAllNonBlock(int fd, const void *data, size_t len);
+    static bool sendAllReliable(int fd, const void *data, size_t len);
     std::string buildRtspUrl(const HttpRequest &req) const;
     HttpResponse serveStaticFile(const std::string &rel_path) const;
 
@@ -55,6 +57,10 @@ private:
     int listen_fd_{-1};
     std::atomic<bool> running_{false};
     std::thread accept_thread_;
+
+    std::mutex client_drain_mutex_;
+    std::condition_variable client_drain_cv_;
+    std::atomic<int> active_clients_{0};
 
     std::mutex mjpeg_clients_mutex_;
     std::vector<int> mjpeg_clients_;

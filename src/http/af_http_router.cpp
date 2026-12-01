@@ -171,15 +171,36 @@ HttpRequest AfHttpRouter::parseRequest(const std::string &raw) {
         req.path = full_url;
     }
 
-    // Extract body
-    size_t body_pos = raw.find("\r\n\r\n");
-    if (body_pos != std::string::npos) {
-        req.body = raw.substr(body_pos + 4);
-    } else {
-        body_pos = raw.find("\n\n");
-        if (body_pos != std::string::npos) {
-            req.body = raw.substr(body_pos + 2);
+    // Extract headers and body
+    size_t hdr_end = raw.find("\r\n\r\n");
+    size_t body_offset = 4;
+    if (hdr_end == std::string::npos) {
+        hdr_end = raw.find("\n\n");
+        body_offset = 2;
+    }
+
+    const size_t hdr_block_end = (hdr_end != std::string::npos) ? hdr_end : raw.size();
+    size_t pos = line_end + ((raw[line_end] == '\r' && line_end + 1 < raw.size() && raw[line_end + 1] == '\n') ? 2 : 1);
+    while (pos < hdr_block_end) {
+        size_t next = raw.find('\n', pos);
+        if (next == std::string::npos || next > hdr_block_end) next = hdr_block_end;
+        std::string hline = raw.substr(pos, next - pos);
+        if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+        size_t colon = hline.find(':');
+        if (colon != std::string::npos) {
+            std::string k = hline.substr(0, colon);
+            std::string v = hline.substr(colon + 1);
+            for (char &c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            size_t vs = v.find_first_not_of(" \t");
+            size_t ve = v.find_last_not_of(" \t");
+            v = (vs == std::string::npos) ? "" : v.substr(vs, ve - vs + 1);
+            req.headers[k] = v;
         }
+        pos = next + 1;
+    }
+
+    if (hdr_end != std::string::npos) {
+        req.body = raw.substr(hdr_end + body_offset);
     }
 
     // If body contains form-urlencoded data (not JSON), parse parameters too
@@ -225,7 +246,7 @@ HttpResponse AfHttpRouter::serveStaticFile(const std::string &relative_path) {
     }
 
     std::vector<std::string> base_dirs = {
-        "/userdata/rk3588_m10_af/web/",
+        "/userdata/rk3588_m10_single/web/",
         "/userdata/web/",
         "web/"
     };

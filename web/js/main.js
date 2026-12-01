@@ -20,6 +20,8 @@
         }
     }
 
+    let initialRoiSynced = false;
+
     async function pollStats() {
         try {
             const resp = await fetch('/api/af/stats');
@@ -27,6 +29,15 @@
             const d = await resp.json();
             state.frameW = d.frame_w || 4000;
             state.frameH = d.frame_h || 3000;
+            if (!initialRoiSynced && d.roi_cx != null && d.roi_cy != null && d.roi_size != null) {
+                state.roiCx = d.roi_cx;
+                state.roiCy = d.roi_cy;
+                state.roiSize = d.roi_size;
+                if (elements.roiSizeInput && document.activeElement !== elements.roiSizeInput) {
+                    elements.roiSizeInput.value = String(d.roi_size);
+                }
+                initialRoiSynced = true;
+            }
             state.zoomMag = d.zoom || 1.00;
             state.minZoom = d.min_zoom || 1.00;
             state.maxZoom = d.max_zoom || 3.24;

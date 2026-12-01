@@ -269,6 +269,8 @@ bool MppRtspEncoder::initEncoder() {
         rtsp_session_ = rtsp_new_session(rtsp_demo_, path.c_str());
         if (!rtsp_session_) {
             std::cerr << "[MPP_RTSP ERR] rtsp_new_session failed for " << path << "\n";
+            rtsp_del_demo(rtsp_demo_);
+            rtsp_demo_ = nullptr;
             deinitEncoder();
             return false;
         }
@@ -291,6 +293,9 @@ bool MppRtspEncoder::initEncoder() {
 
 void MppRtspEncoder::deinitEncoder() {
     if (mpp_ctx_) {
+        if (mpp_mpi_) {
+            mpp_mpi_->reset(mpp_ctx_);
+        }
         mpp_destroy(mpp_ctx_);
         mpp_ctx_ = nullptr;
         mpp_mpi_ = nullptr;

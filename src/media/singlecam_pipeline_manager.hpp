@@ -3,6 +3,7 @@
 #include "af_types.hpp"
 #include "caf_service.hpp"
 #include "hill_climbing_af.hpp"
+#include "m10_af_core_adapters.hpp"
 #include "m10_af_stats_provider.hpp"
 #include "m10_config_loader.hpp"
 
@@ -69,6 +70,7 @@ public:
     bool triggerAf(bool force_global = false);
     void abortAf();
     AfState getAfState() const;
+    bool isAfBusy() const { return af_busy_.load(); }
     float getLastBestFv() const { return last_best_fv_.load(); }
     bool isPostZoomAfPending() const { return post_zoom_af_pending_.load(); }
 
@@ -87,8 +89,9 @@ public:
 
     // Config updates
     void updateAfConfig(const HillClimbingConfig &af_cfg);
+    void updateServerConfig(const M10ServerConfig &srv_cfg);
     HillClimbingConfig getAfConfig() const;
-    const M10ServerConfig &getServerConfig() const { return srv_cfg_; }
+    M10ServerConfig getServerConfig() const;
 
     void setParfocalTrackEnabled(bool enabled) { parfocal_track_enabled_.store(enabled); }
     bool isParfocalTrackEnabled() const { return parfocal_track_enabled_.load(); }
@@ -98,11 +101,16 @@ public:
 
 private:
     void captureLoop();
+    void jpegWorkerLoop();
     void motorWorkerLoop();
     void runHomeSequence();
+    void spawnAfThreadLocked(bool force_global, bool post_zoom_fast);
     void runAfTask(bool force_global, bool post_zoom_fast);
-    bool encodeJpegFromFd(int src_fd, int src_w, int src_h, int dst_w, int dst_h,
-                          int quality, std::vector<uint8_t> &out_jpeg);
+
+    bool initPersistentJpegEncoder();
+    void deinitPersistentJpegEncoder();
+    bool encodeJpegSlot(void *mpp_buf, int w, int h, int hs, int vs,
+                        int quality, std::vector<uint8_t> &out_jpeg);
 
     M10ServerConfig srv_cfg_;
     HillClimbingConfig af_cfg_;
@@ -114,13 +122,18 @@ private:
 
 #ifdef M10_SINGLE_HAVE_HW_MEDIA
     std::unique_ptr<media::MppRtspEncoder> rtsp_encoder_;
+    struct JpegHwState;
+    std::unique_ptr<JpegHwState> jpeg_hw_;
 #endif
     std::unique_ptr<HillClimbingAf> af_engine_;
+    M10FocusActuatorAdapter actuator_adapter_;
+    M10FocusStatsProviderAdapter stats_adapter_;
 
     struct rk_aiq_sys_ctx_s *aiq_ctx_{nullptr};
     void *vi_ctx_{nullptr};
 
     std::thread capture_thread_;
+    std::thread jpeg_thread_;
     std::thread motor_thread_;
     std::thread home_thread_;
     std::thread af_thread_;
@@ -139,7 +152,7 @@ private:
 
     std::mutex zoom_mutex_;
     std::condition_variable zoom_cv_;
-    bool zoom_req_pending_{false};
+    std::atomic<uint64_t> zoom_req_seq_{0};
 
     mutable std::mutex roi_mutex_;
     int roi_cx_{2000};
@@ -149,6 +162,11 @@ private:
     std::mutex mjpeg_cb_mutex_;
     MjpegCallback mjpeg_cb_;
     std::atomic<int> mjpeg_client_count_{0};
+
+    std::mutex jpeg_mailbox_mutex_;
+    std::condition_variable jpeg_mailbox_cv_;
+    bool jpeg_mailbox_ready_{false};
+    bool jpeg_mailbox_fullres_{false};
 
     std::mutex snap_mutex_;
     std::condition_variable snap_cv_;

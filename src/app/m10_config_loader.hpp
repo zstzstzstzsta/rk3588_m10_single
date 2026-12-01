@@ -46,6 +46,7 @@ struct M10ServerConfig {
     // Single-camera 4000x3000 capture & 1280x960 4:3 preview
     std::string camera_device{"/dev/video22"};
     std::string sensor_name{"m00_b_imx586 7-001a"};
+    std::string iq_dir{""};
     int camera_width{4000};
     int camera_height{3000};
     int preview_width{1280};
@@ -55,7 +56,7 @@ struct M10ServerConfig {
     // ISP RAWAF IPC
     std::string isp_socket{"/tmp/UNIX.domain0"};
     int isp_timeout_ms{400};
-    bool isp_fallback_cpu{true};
+    bool isp_fallback_cpu{false};
 
     // Safety & Debug switches
     bool allow_raw_step{false};

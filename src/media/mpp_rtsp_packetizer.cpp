@@ -9,13 +9,14 @@ bool hasParameterSetHeader(const uint8_t *data, size_t len, const std::string &c
     if (!data || len < 5) {
         return false;
     }
+    const size_t scan_len = std::min<size_t>(len, 512);
     const bool is_h264 = (codec == "h264");
-    for (size_t i = 0; i + 4 < len; ++i) {
+    for (size_t i = 0; i + 4 < scan_len; ++i) {
         if (data[i] == 0 && data[i + 1] == 0) {
             size_t header_offset = 0;
-            if (data[i + 2] == 0 && data[i + 3] == 1 && i + 4 < len) {
+            if (data[i + 2] == 0 && data[i + 3] == 1 && i + 4 < scan_len) {
                 header_offset = i + 4;
-            } else if (data[i + 2] == 1 && i + 3 < len) {
+            } else if (data[i + 2] == 1 && i + 3 < scan_len) {
                 header_offset = i + 3;
             }
             if (header_offset > 0) {
