@@ -152,7 +152,10 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
         [this]() {
             if (af_engine_) af_engine_->invalidateCoarsePrior();
         },
-        [this]() { return af_busy_.load() || zooming_.load() || post_zoom_af_pending_.load(); },
+        [this]() {
+            return af_busy_.load() || zooming_.load() || post_zoom_af_pending_.load() ||
+                   home_state_.load() != static_cast<int>(HomeState::READY);
+        },
         [this]() { return getAfState(); },
         [this]() { return af_engine_ ? af_engine_->isLastSearchGlobal() : false; },
         [this]() { return af_engine_ ? af_engine_->isLastSearchLowConfidence() : false; },
@@ -578,8 +581,10 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
         const int cur_step = motor_->getCurrentStep();
         if (res.success) {
             model.updateValidChannel(motor_->readZoomPosition(), cur_step, 30, 1.30f);
+            if (!af_abort_req_.load()) {
+                persistFocusAndZoomState(current_zoom_mag_.load(), cur_step);
+            }
         }
-        persistFocusAndZoomState(current_zoom_mag_.load(), cur_step);
     }
     finish();
 }

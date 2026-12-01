@@ -17,6 +17,7 @@ extern "C" {
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <unistd.h>
 
@@ -60,7 +61,7 @@ AfEvalSource parseEvalSource(const char *raw) {
 void fsyncParentDir(const std::string &file_path) {
     const size_t slash = file_path.find_last_of('/');
     const std::string dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : file_path.substr(0, slash));
-    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) {
         ::fsync(dfd);
         ::close(dfd);
@@ -68,8 +69,11 @@ void fsyncParentDir(const std::string &file_path) {
 }
 
 bool atomicWriteFileWithFsync(const std::string &target_path, const std::string &content) {
+    static std::mutex s_save_mtx;
+    std::lock_guard<std::mutex> lock(s_save_mtx);
+
     const std::string tmp_path = target_path + ".tmp";
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         return false;
     }
@@ -381,8 +385,11 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
 
     ofs << "[camera]\n"
         << "device = " << server_cfg.camera_device << "\n"
-        << "sensor_name = " << server_cfg.sensor_name << "\n"
-        << "width = " << server_cfg.camera_width << "\n"
+        << "sensor_name = " << server_cfg.sensor_name << "\n";
+    if (!server_cfg.iq_dir.empty()) {
+        ofs << "iq_dir = " << server_cfg.iq_dir << "\n";
+    }
+    ofs << "width = " << server_cfg.camera_width << "\n"
         << "height = " << server_cfg.camera_height << "\n"
         << "preview_width = " << server_cfg.preview_width << "\n"
         << "preview_height = " << server_cfg.preview_height << "\n"

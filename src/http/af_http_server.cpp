@@ -276,7 +276,7 @@ bool applyNetworkConfig(bool is_dhcp,
 
     {
         const std::string content = oss.str();
-        const int fd = ::open(tmp_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const int fd = ::open(tmp_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) {
             err_msg = "Cannot open file for writing: " + tmp_file;
             return false;
@@ -290,11 +290,17 @@ bool applyNetworkConfig(bool is_dhcp,
                 continue;
             } else {
                 ::close(fd);
+                ::unlink(tmp_file.c_str());
                 err_msg = "Failed to write network config to " + tmp_file;
                 return false;
             }
         }
-        ::fsync(fd);
+        if (::fsync(fd) != 0) {
+            ::close(fd);
+            ::unlink(tmp_file.c_str());
+            err_msg = "Failed to fsync network config " + tmp_file;
+            return false;
+        }
         ::close(fd);
     }
 
@@ -319,8 +325,8 @@ bool applyNetworkConfig(bool is_dhcp,
     }
 
     if (last_slash != std::string::npos) {
-        const std::string parent_dir = target_file.substr(0, last_slash);
-        const int dfd = ::open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        const std::string parent_dir = (last_slash == 0) ? "/" : target_file.substr(0, last_slash);
+        const int dfd = ::open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dfd >= 0) {
             ::fsync(dfd);
             ::close(dfd);
@@ -686,6 +692,7 @@ void AfHttpServer::registerRoutes() {
         }
         if (pipeline_) pipeline_->cafService().notifyManualFocus();
         const int cur_step = motor_->getCurrentStep();
+        lease.release();
         if (pipeline_) {
             pipeline_->persistFocusAndZoomState(pipeline_->getCurrentZoom(), cur_step);
         }
@@ -708,6 +715,7 @@ void AfHttpServer::registerRoutes() {
         }
         if (pipeline_) pipeline_->cafService().notifyManualFocus();
         const int cur_step = motor_->getCurrentStep();
+        lease.release();
         if (pipeline_) {
             pipeline_->persistFocusAndZoomState(pipeline_->getCurrentZoom(), cur_step);
         }
@@ -757,37 +765,52 @@ void AfHttpServer::registerRoutes() {
 
     router_.addRoute("POST", "/api/af/config", [this](const HttpRequest &req) {
         nlohmann::json body = req.parseJsonBody();
-        std::lock_guard<std::mutex> lock(cfg_mutex_);
-        HillClimbingConfig af = pipeline_ ? pipeline_->getAfConfig() : af_cfg_;
-        if (body.contains("post_zoom_af_mode")) {
-            af.post_zoom_af_mode = body["post_zoom_af_mode"].get<std::string>();
-        }
-        if (body.contains("caf_enabled")) {
-            af.caf_enabled = body["caf_enabled"].get<bool>();
-            if (pipeline_) pipeline_->cafService().setEnabled(af.caf_enabled);
-        }
-        if (body.contains("zoom_psum_max")) {
-            srv_cfg_.zoom_psum_max = std::clamp(body["zoom_psum_max"].get<int>(), 8, 36);
-        }
+        M10ServerConfig srv_snap;
+        HillClimbingConfig af_snap;
+        bool caf_changed = false;
         bool roi_ae_changed = false;
-        bool roi_ae_val = srv_cfg_.roi_ae_sync;
-        if (body.contains("roi_ae_sync") && body["roi_ae_sync"].is_boolean()) {
-            roi_ae_val = body["roi_ae_sync"].get<bool>();
-            srv_cfg_.roi_ae_sync = roi_ae_val;
-            roi_ae_changed = true;
+        bool roi_ae_val = true;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            if (pipeline_) {
+                srv_cfg_ = pipeline_->getServerConfig();
+                af_cfg_ = pipeline_->getAfConfig();
+            }
+            if (body.contains("post_zoom_af_mode") && body["post_zoom_af_mode"].is_string()) {
+                af_cfg_.post_zoom_af_mode = body["post_zoom_af_mode"].get<std::string>();
+            }
+            if (body.contains("caf_enabled") && body["caf_enabled"].is_boolean()) {
+                af_cfg_.caf_enabled = body["caf_enabled"].get<bool>();
+                caf_changed = true;
+            }
+            if (body.contains("zoom_psum_max") && body["zoom_psum_max"].is_number_integer()) {
+                srv_cfg_.zoom_psum_max = std::clamp(body["zoom_psum_max"].get<int>(), 8, 36);
+            }
+            if (body.contains("roi_ae_sync") && body["roi_ae_sync"].is_boolean()) {
+                roi_ae_val = body["roi_ae_sync"].get<bool>();
+                srv_cfg_.roi_ae_sync = roi_ae_val;
+                roi_ae_changed = true;
+            }
+            srv_snap = srv_cfg_;
+            af_snap = af_cfg_;
         }
-        af_cfg_ = af;
+
         if (pipeline_) {
-            pipeline_->updateAfConfig(af);
-            pipeline_->updateServerConfig(srv_cfg_);
+            pipeline_->updateAfConfig(af_snap);
+            pipeline_->updateServerConfig(srv_snap);
+            if (caf_changed) {
+                pipeline_->cafService().setEnabled(af_snap.caf_enabled);
+            }
             if (roi_ae_changed) {
                 pipeline_->setRoiAeSync(roi_ae_val);
             }
         } else if (motor_ && motor_->isPositionValid()) {
-            motor_->setPsumMax(srv_cfg_.zoom_psum_max);
+            motor_->setPsumMax(srv_snap.zoom_psum_max);
         }
-        M10ConfigLoader::saveToFile(srv_cfg_.config_file_path, af_cfg_, srv_cfg_);
-        return HttpResponse::json({{"ok", true}, {"roi_ae_sync", srv_cfg_.roi_ae_sync}});
+        if (!srv_snap.config_file_path.empty()) {
+            M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+        }
+        return HttpResponse::json({{"ok", true}, {"roi_ae_sync", srv_snap.roi_ae_sync}});
     });
 
     router_.addRoute("GET", "/api/af/ranges", [this](const HttpRequest &) {
@@ -909,7 +932,10 @@ void AfHttpServer::registerRoutes() {
             af_snap = af_cfg_;
         }
         if (motor_) motor_->setBacklashSteps(steps);
-        if (pipeline_) pipeline_->updateAfConfig(af_snap);
+        if (pipeline_) {
+            pipeline_->updateAfConfig(af_snap);
+            pipeline_->updateServerConfig(srv_snap);
+        }
         if (!srv_snap.config_file_path.empty()) {
             M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
         }

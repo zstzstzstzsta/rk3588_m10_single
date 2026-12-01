@@ -21,6 +21,8 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 extern "C" {
 struct m10 *m10_create_mock(int homed, int pos_valid, int zoom, int focus, int zoom_idx, int dist);
@@ -372,14 +374,49 @@ int main() {
 
         pipeline.persistFocusAndZoomState(2.50f, 120);
 
+        // Cross-route anti-rollback check: POST /api/af/config after zoom/focus persist
+        HttpRequest ae_on_req;
+        ae_on_req.method = "POST";
+        ae_on_req.path = "/api/af/config";
+        ae_on_req.body = R"({"roi_ae_sync":true})";
+        assert(server.dispatchRequestForTest(ae_on_req).status_code == 200);
+
+        HttpRequest ae_off_req;
+        ae_off_req.method = "POST";
+        ae_off_req.path = "/api/af/config";
+        ae_off_req.body = R"({"roi_ae_sync":false})";
+        assert(server.dispatchRequestForTest(ae_off_req).status_code == 200);
+
         HillClimbingConfig reloaded_af;
         M10ServerConfig reloaded_srv;
         assert(M10ConfigLoader::loadFromFile(runtime_tmp_ini, reloaded_af, reloaded_srv));
+        assert(reloaded_srv.roi_ae_sync == false);
         assert(reloaded_srv.roi_cx == 1600 && reloaded_srv.roi_cy == 1200 && reloaded_srv.roi_size == 640);
         assert(reloaded_srv.parfocal_track == false);
         assert(reloaded_af.caf_enabled == false);
         assert(std::fabs(reloaded_srv.last_zoom_mag - 2.50f) < 0.01f);
         assert(reloaded_srv.last_focus_step == 120);
+
+        // Concurrent saveToFile() smoke test (4 threads x 20 writes)
+        std::vector<std::thread> writers;
+        for (int t = 0; t < 4; ++t) {
+            writers.emplace_back([&, t]() {
+                HillClimbingConfig t_af = reloaded_af;
+                M10ServerConfig t_srv = reloaded_srv;
+                for (int i = 0; i < 20; ++i) {
+                    t_srv.last_focus_step = -500 + t * 50 + i;
+                    assert(M10ConfigLoader::saveToFile(runtime_tmp_ini, t_af, t_srv));
+                }
+            });
+        }
+        for (auto &w : writers) {
+            w.join();
+        }
+        HillClimbingConfig conc_af;
+        M10ServerConfig conc_srv;
+        assert(M10ConfigLoader::loadFromFile(runtime_tmp_ini, conc_af, conc_srv));
+        assert(conc_srv.camera_width == 4000 && conc_srv.camera_height == 3000);
+        assert(conc_srv.roi_ae_sync == false);
     }
 
     // Verify GET /api/af/caf/status exposes baseline_fv, f6_retries, cooldown_remain_sec
