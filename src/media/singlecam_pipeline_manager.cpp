@@ -489,8 +489,12 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
         ThreePointApexConfig tpa_cfg;
         tpa_cfg.soft_min = cfg.min_step;
         tpa_cfg.soft_max = cfg.max_step;
-        tpa_cfg.backlash_steps = cfg.backlash_steps;
-        tpa_cfg.delta_steps = std::max(8, cfg.two_stage_fine_step * 4);
+        tpa_cfg.backlash_steps = 0;
+        tpa_cfg.delta_steps = 14;
+        tpa_cfg.max_extensions = 3;
+        tpa_cfg.settle_ms = 50;
+        tpa_cfg.min_contrast_ratio = 1.15f;
+        tpa_cfg.min_fv_span = 20.0f;
         const int cur_f = motor_->getCurrentStep();
         ThreePointApexAf tpa;
         ThreePointApexResult res = tpa.run(
@@ -511,6 +515,11 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
     if (af_engine_) {
         actuator_adapter_.setLeaseOwner(lease_owner);
         af_engine_->setConfig(toAfAlgoConfig(cfg));
+        if (post_zoom_fast) {
+            af_engine_->setPostZoomTargetHint(motor_->getCurrentStep(), 120);
+        } else {
+            af_engine_->clearPostZoomTargetHint();
+        }
         AfResult res = force_global ? af_engine_->runGlobalSweep() : af_engine_->runOneShot();
         last_best_fv_.store(af_engine_->getBestFv());
         if (res.success) {

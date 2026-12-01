@@ -43,6 +43,10 @@ int main() {
     assert(srv_cfg.rtsp_fps == 30);
     assert(srv_cfg.rtsp_slice_split);
     assert(srv_cfg.rtsp_slice_size_kb == 500);
+    assert(af_cfg.zoom_focus_map_enabled == true);
+    assert(af_cfg.zoom_focus_formula_enabled == true);
+    assert(af_cfg.zoom_focus_ranges.size() == 15);
+    assert(af_cfg.motor_settle_time_ms == 45);
 
     // Verify saveToFile round-trip
     const std::string tmp_ini = "/tmp/test_singlecam_config_roundtrip.ini";
@@ -52,6 +56,10 @@ int main() {
     assert(M10ConfigLoader::loadFromFile(tmp_ini, af_cfg2, srv_cfg2));
     assert(srv_cfg2.camera_width == 4000 && srv_cfg2.camera_height == 3000);
     assert(srv_cfg2.rtsp_slice_size_kb == 500);
+    assert(af_cfg2.zoom_focus_map_enabled == true);
+    assert(af_cfg2.zoom_focus_formula_enabled == true);
+    assert(af_cfg2.zoom_focus_ranges.size() == 15);
+    assert(af_cfg2.motor_settle_time_ms == 45);
     std::remove(tmp_ini.c_str());
 
     // Capture 1:1 4000x3000 hardware ROI hook calls

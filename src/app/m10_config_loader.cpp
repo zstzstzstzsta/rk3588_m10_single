@@ -11,8 +11,11 @@ extern "C" {
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 
 namespace rkdv {
 namespace af {
@@ -24,6 +27,19 @@ std::string toLowerCopy(std::string s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return s;
+}
+
+std::string trimCopy(const std::string &s) {
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+std::string fmtFloat(float v, int prec) {
+    std::ostringstream ss;
+    ss << std::fixed << std::setprecision(prec) << v;
+    return ss.str();
 }
 
 AfEvalSource parseEvalSource(const char *raw) {
@@ -156,7 +172,17 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     server_cfg.roi_size = std::clamp(iniparser_getint(ini, "af:roi_size", 512), 32, std::min(server_cfg.camera_width, server_cfg.camera_height));
 
     af_cfg.skip_frames = std::clamp(iniparser_getint(ini, "af:skip_frames", 2), 0, 10);
-    af_cfg.motor_settle_time_ms = std::clamp(iniparser_getint(ini, "af:motor_settle_time_ms", 80), 0, 1000);
+    {
+        int settle = af_cfg.motor_settle_time_ms;
+        if (iniparser_find_entry(ini, "af:motor_settle_time_ms")) {
+            settle = iniparser_getint(ini, "af:motor_settle_time_ms", settle);
+        } else if (iniparser_find_entry(ini, "af:settle_time_ms")) {
+            settle = iniparser_getint(ini, "af:settle_time_ms", settle);
+        } else {
+            settle = 45;
+        }
+        af_cfg.motor_settle_time_ms = std::clamp(settle, 0, 1000);
+    }
     af_cfg.deep_blur_fv = static_cast<float>(iniparser_getdouble(ini, "af:deep_blur_fv", 60.0));
     af_cfg.contrast_ratio_min = static_cast<float>(iniparser_getdouble(ini, "af:contrast_ratio_min", 1.3));
     af_cfg.use_discrete_max = (iniparser_getboolean(ini, "af:use_discrete_max", 0) != 0);
@@ -171,8 +197,101 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     af_cfg.caf_cooldown_sec = static_cast<float>(iniparser_getdouble(ini, "af:caf_cooldown_sec", 2.0));
     af_cfg.motion_threshold = static_cast<float>(iniparser_getdouble(ini, "af:motion_threshold", 8.0));
     af_cfg.caf_min_texture_std = static_cast<float>(iniparser_getdouble(ini, "af:caf_min_texture_std", 4.0));
-    af_cfg.two_stage_coarse_step = std::clamp(iniparser_getint(ini, "af:two_stage_coarse_step", 24), 4, 200);
-    af_cfg.two_stage_fine_step = std::clamp(iniparser_getint(ini, "af:two_stage_fine_step", 4), 1, 50);
+
+    {
+        int c_step = af_cfg.two_stage_coarse_step;
+        if (iniparser_find_entry(ini, "af:two_stage_coarse_step")) {
+            c_step = iniparser_getint(ini, "af:two_stage_coarse_step", c_step);
+        } else if (iniparser_find_entry(ini, "af:coarse_step")) {
+            c_step = iniparser_getint(ini, "af:coarse_step", c_step);
+        }
+        af_cfg.two_stage_coarse_step = std::clamp(c_step, 4, 200);
+
+        int f_step = af_cfg.two_stage_fine_step;
+        if (iniparser_find_entry(ini, "af:two_stage_fine_step")) {
+            f_step = iniparser_getint(ini, "af:two_stage_fine_step", f_step);
+        } else if (iniparser_find_entry(ini, "af:fine_step")) {
+            f_step = iniparser_getint(ini, "af:fine_step", f_step);
+        }
+        af_cfg.two_stage_fine_step = std::clamp(f_step, 1, 50);
+    }
+
+    af_cfg.two_stage_fine_radius = std::clamp(
+        iniparser_getint(ini, "af:fine_search_range", af_cfg.two_stage_fine_radius), 4, 200);
+    {
+        const char *fs = iniparser_getstring(ini, "af:fine_strategy", af_cfg.fine_strategy.c_str());
+        std::string strategy = fs ? toLowerCopy(trimCopy(fs)) : "climb";
+        if (strategy == "gs" || strategy == "climb") {
+            af_cfg.fine_strategy = strategy;
+        } else {
+            af_cfg.fine_strategy = "climb";
+        }
+    }
+    af_cfg.two_stage_coarse_drop_limit = std::max(
+        1, iniparser_getint(ini, "af:two_stage_coarse_drop_limit", af_cfg.two_stage_coarse_drop_limit));
+    af_cfg.two_stage_coarse_drop_ratio = static_cast<float>(
+        iniparser_getdouble(ini, "af:two_stage_coarse_drop_ratio", af_cfg.two_stage_coarse_drop_ratio));
+    af_cfg.two_stage_drop_limit = std::max(
+        1, iniparser_getint(ini, "af:two_stage_drop_limit", af_cfg.two_stage_drop_limit));
+    af_cfg.direct_fine_step = std::clamp(
+        iniparser_getint(ini, "af:direct_fine_step", af_cfg.direct_fine_step), 1, 100);
+    af_cfg.direct_fine_radius = std::clamp(
+        iniparser_getint(ini, "af:direct_fine_radius", af_cfg.direct_fine_radius), 10, 400);
+    af_cfg.direct_fine_drop_limit = std::max(
+        1, iniparser_getint(ini, "af:direct_fine_drop_limit", af_cfg.direct_fine_drop_limit));
+    af_cfg.zoom_focus_formula_enabled = (iniparser_getboolean(
+        ini, "af:zoom_focus_formula_enabled", af_cfg.zoom_focus_formula_enabled ? 1 : 0) != 0);
+    af_cfg.zoom_focus_formula_margin = std::clamp(
+        iniparser_getint(ini, "af:zoom_focus_formula_margin", af_cfg.zoom_focus_formula_margin), 0, 200);
+
+    // [zoom_focus_map] E5739A zoom-to-focus adaptive search range table
+    {
+        bool map_default = af_cfg.zoom_focus_map_enabled;
+        if (iniparser_find_entry(ini, "af:zoom_focus_map_enabled")) {
+            map_default = (iniparser_getboolean(ini, "af:zoom_focus_map_enabled", map_default ? 1 : 0) != 0);
+        }
+        af_cfg.zoom_focus_map_enabled = (iniparser_getboolean(
+            ini, "zoom_focus_map:enabled", map_default ? 1 : 0) != 0);
+
+        const char *ranges_str = iniparser_getstring(ini, "zoom_focus_map:ranges", nullptr);
+        if (ranges_str && std::strlen(ranges_str) > 0) {
+            std::vector<ZoomFocusRange> parsed_ranges;
+            std::stringstream ss(ranges_str);
+            std::string token;
+            while (std::getline(ss, token, ',')) {
+                token = trimCopy(token);
+                if (token.empty()) continue;
+                float z_min = 0.0f, z_max = 0.0f, z_step = 0.0f;
+                int f_limit = max_f, f_min = min_f, f_max = max_f;
+                int c_step = af_cfg.two_stage_coarse_step;
+                int f_step = af_cfg.two_stage_fine_step;
+                int matched = std::sscanf(token.c_str(), "%f-%f:%d:%d-%d:%d:%d:%f",
+                                          &z_min, &z_max, &f_limit, &f_min, &f_max,
+                                          &c_step, &f_step, &z_step);
+                if (matched == 8 || matched == 7) {
+                    if (matched == 7 || z_step < 0.1f) {
+                        z_step = ZoomFocusRange::defaultZoomStepForMag(z_min);
+                    }
+                    z_step = std::round(std::clamp(z_step, 0.1f, 5.0f) * 10.0f) / 10.0f;
+                    z_min = std::clamp(z_min, server_cfg.min_zoom_mag, server_cfg.max_zoom_mag);
+                    z_max = std::clamp(z_max, server_cfg.min_zoom_mag, server_cfg.max_zoom_mag);
+                    f_limit = std::clamp(f_limit, min_f, max_f);
+                    f_min = std::clamp(f_min, min_f, max_f);
+                    f_max = std::clamp(f_max, min_f, max_f);
+                    if (z_max > z_min && f_max > f_min && c_step > 0 && f_step > 0) {
+                        parsed_ranges.push_back({z_min, z_max, f_limit, f_min, f_max, c_step, f_step, z_step});
+                    }
+                }
+            }
+            if (!parsed_ranges.empty()) {
+                std::sort(parsed_ranges.begin(), parsed_ranges.end(),
+                          [](const ZoomFocusRange &a, const ZoomFocusRange &b) {
+                              return a.min_zoom < b.min_zoom;
+                          });
+                af_cfg.zoom_focus_ranges = std::move(parsed_ranges);
+            }
+        }
+    }
 
     // [zoom_dynamics]
     server_cfg.zoom_psum_max = std::clamp(iniparser_getint(ini, "zoom_dynamics:zoom_psum_max", kDefaultZoomPsumMax), 8, 36);
@@ -248,7 +367,30 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
         << "motion_threshold = " << af_cfg.motion_threshold << "\n"
         << "caf_min_texture_std = " << af_cfg.caf_min_texture_std << "\n"
         << "two_stage_coarse_step = " << af_cfg.two_stage_coarse_step << "\n"
-        << "two_stage_fine_step = " << af_cfg.two_stage_fine_step << "\n\n"
+        << "two_stage_fine_step = " << af_cfg.two_stage_fine_step << "\n"
+        << "fine_search_range = " << af_cfg.two_stage_fine_radius << "\n"
+        << "fine_strategy = " << af_cfg.fine_strategy << "\n"
+        << "two_stage_coarse_drop_limit = " << af_cfg.two_stage_coarse_drop_limit << "\n"
+        << "two_stage_coarse_drop_ratio = " << af_cfg.two_stage_coarse_drop_ratio << "\n"
+        << "two_stage_drop_limit = " << af_cfg.two_stage_drop_limit << "\n"
+        << "direct_fine_step = " << af_cfg.direct_fine_step << "\n"
+        << "direct_fine_radius = " << af_cfg.direct_fine_radius << "\n"
+        << "direct_fine_drop_limit = " << af_cfg.direct_fine_drop_limit << "\n"
+        << "zoom_focus_formula_enabled = " << (af_cfg.zoom_focus_formula_enabled ? "true" : "false") << "\n"
+        << "zoom_focus_formula_margin = " << af_cfg.zoom_focus_formula_margin << "\n\n"
+
+        << "[zoom_focus_map]\n"
+        << "enabled = " << (af_cfg.zoom_focus_map_enabled ? "true" : "false") << "\n"
+        << "ranges = ";
+    for (size_t i = 0; i < af_cfg.zoom_focus_ranges.size(); ++i) {
+        const auto &r = af_cfg.zoom_focus_ranges[i];
+        if (i > 0) ofs << ", ";
+        ofs << fmtFloat(r.min_zoom, 2) << "-" << fmtFloat(r.max_zoom, 2) << ":"
+            << r.focus_limit << ":" << r.focus_min << "-" << r.focus_max << ":"
+            << r.coarse_step << ":" << r.fine_step << ":"
+            << fmtFloat(r.effectiveZoomStep(), 1);
+    }
+    ofs << "\n\n"
 
         << "[motor]\n"
         << "lens_type = " << server_cfg.lens_type << "\n"
