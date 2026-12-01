@@ -1,0 +1,147 @@
+#include "singlecam_pipeline_manager.hpp"
+
+#include "mpp_rtsp_packetizer.hpp"
+#include "rkaiq_af_adapter.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace rkdv {
+namespace af {
+
+namespace {
+int clampEven(int v, int lo, int hi) {
+    return std::clamp(v, lo, hi) & ~1;
+}
+} // namespace
+
+SingleCamPipelineManager::SingleCamPipelineManager() = default;
+SingleCamPipelineManager::~SingleCamPipelineManager() { stop(); }
+
+bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
+                                    const HillClimbingConfig &af_cfg,
+                                    M10LensMotor *motor,
+                                    M10AfStatsProvider *stats_provider) {
+    srv_cfg_ = srv_cfg;
+    af_cfg_ = af_cfg;
+    motor_ = motor;
+    stats_provider_ = stats_provider;
+    roi_cx_ = std::clamp(srv_cfg_.roi_cx, 0, srv_cfg_.camera_width);
+    roi_cy_ = std::clamp(srv_cfg_.roi_cy, 0, srv_cfg_.camera_height);
+    roi_size_ = std::clamp(srv_cfg_.roi_size, 32, std::min(srv_cfg_.camera_width, srv_cfg_.camera_height));
+    current_zoom_mag_.store(srv_cfg_.min_zoom_mag);
+    target_zoom_mag_.store(srv_cfg_.min_zoom_mag);
+    if (stats_provider_) {
+        stats_provider_->setRoi(roi_cx_, roi_cy_, roi_size_);
+    }
+    return true;
+}
+
+bool SingleCamPipelineManager::start() {
+    running_.store(true);
+    home_state_.store(static_cast<int>(HomeState::READY));
+    return true;
+}
+
+void SingleCamPipelineManager::stop() {
+    running_.store(false);
+}
+
+bool SingleCamPipelineManager::triggerHome() {
+    home_state_.store(static_cast<int>(HomeState::READY));
+    current_zoom_mag_.store(1.00f);
+    target_zoom_mag_.store(1.00f);
+    return true;
+}
+
+std::string SingleCamPipelineManager::getHomeStateName() const {
+    switch (getHomeState()) {
+        case HomeState::IDLE: return "idle";
+        case HomeState::HOMING: return "homing";
+        case HomeState::READY: return "ready";
+        case HomeState::FAILED: return "failed";
+    }
+    return "idle";
+}
+
+bool SingleCamPipelineManager::setTargetZoom(float mag) {
+    if (!std::isfinite(mag) || mag < srv_cfg_.min_zoom_mag || mag > srv_cfg_.max_zoom_mag) {
+        return false;
+    }
+    target_zoom_mag_.store(mag);
+    current_zoom_mag_.store(mag);
+    return true;
+}
+
+bool SingleCamPipelineManager::setRoi(int cx, int cy, int size) {
+    const int w = srv_cfg_.camera_width;
+    const int h = srv_cfg_.camera_height;
+    const int clamped_size = clampEven(size, 32, std::min(w, h));
+    const int half = clamped_size / 2;
+    const int clamped_cx = std::clamp(cx, half, w - half);
+    const int clamped_cy = std::clamp(cy, half, h - half);
+
+    {
+        std::lock_guard<std::mutex> lock(roi_mutex_);
+        roi_cx_ = clamped_cx;
+        roi_cy_ = clamped_cy;
+        roi_size_ = clamped_size;
+    }
+    if (stats_provider_) {
+        stats_provider_->setRoi(clamped_cx, clamped_cy, clamped_size);
+    }
+
+    const uint16_t win_x = static_cast<uint16_t>(clampEven(clamped_cx - half, 0, w - clamped_size));
+    const uint16_t win_y = static_cast<uint16_t>(clampEven(clamped_cy - half, 0, h - clamped_size));
+    const uint16_t win_w = static_cast<uint16_t>(clamped_size);
+    const uint16_t win_h = static_cast<uint16_t>(clamped_size);
+    RkaiqAfAdapter::updateRoiWindow(nullptr, win_x, win_y, win_w, win_h);
+    RkaiqAfAdapter::updateAeWindow(nullptr, win_x, win_y, win_w, win_h);
+    return true;
+}
+
+void SingleCamPipelineManager::getRoi(int &cx, int &cy, int &size) const {
+    std::lock_guard<std::mutex> lock(roi_mutex_);
+    cx = roi_cx_;
+    cy = roi_cy_;
+    size = roi_size_;
+}
+
+bool SingleCamPipelineManager::triggerAf(bool force_global) {
+    (void)force_global;
+    return true;
+}
+
+void SingleCamPipelineManager::abortAf() {}
+
+AfState SingleCamPipelineManager::getAfState() const {
+    return AfState::IDLE;
+}
+
+void SingleCamPipelineManager::registerMjpegCallback(MjpegCallback cb) {
+    std::lock_guard<std::mutex> lock(mjpeg_cb_mutex_);
+    mjpeg_cb_ = std::move(cb);
+}
+
+void SingleCamPipelineManager::setMjpegClientCount(int count) {
+    mjpeg_client_count_.store(std::max(0, count));
+}
+
+bool SingleCamPipelineManager::captureJpegSnapshot(std::vector<uint8_t> &out_jpeg, bool fullres) {
+    (void)out_jpeg;
+    (void)fullres;
+    return false;
+}
+
+void SingleCamPipelineManager::updateAfConfig(const HillClimbingConfig &af_cfg) {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    af_cfg_ = af_cfg;
+}
+
+HillClimbingConfig SingleCamPipelineManager::getAfConfig() const {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    return af_cfg_;
+}
+
+} // namespace af
+} // namespace rkdv

@@ -1,0 +1,129 @@
+#include "af_http_server.hpp"
+#include "m10_af_stats_provider.hpp"
+#include "m10_config_loader.hpp"
+#include "rkaiq_af_adapter.hpp"
+#include "singlecam_pipeline_manager.hpp"
+
+#include <rkdv_m10_lens/m10_lens_motor.hpp>
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <string>
+
+using namespace rkdv::af;
+
+int main() {
+    std::cout << "=== Running test_singlecam_contract ===\n";
+
+    const std::string ini_path = std::string(M10_SINGLE_SOURCE_DIR) + "/config/af_config.ini";
+    HillClimbingConfig af_cfg;
+    M10ServerConfig srv_cfg;
+    assert(M10ConfigLoader::loadFromFile(ini_path, af_cfg, srv_cfg));
+
+    assert(srv_cfg.camera_width == 4000);
+    assert(srv_cfg.camera_height == 3000);
+    assert(srv_cfg.preview_width == 1280);
+    assert(srv_cfg.preview_height == 960);
+    assert(srv_cfg.roi_cx == 2000);
+    assert(srv_cfg.roi_cy == 1500);
+    assert(srv_cfg.roi_size == 512);
+    assert(std::fabs(srv_cfg.min_zoom_mag - 1.00f) < 1e-4f);
+    assert(std::fabs(srv_cfg.max_zoom_mag - 3.24f) < 1e-4f);
+    assert(srv_cfg.rtsp_codec == "h265");
+    assert(srv_cfg.rtsp_fps == 30);
+    assert(srv_cfg.rtsp_slice_split);
+    assert(srv_cfg.rtsp_slice_size_kb == 500);
+
+    // Verify saveToFile round-trip
+    const std::string tmp_ini = "/tmp/test_singlecam_config_roundtrip.ini";
+    assert(M10ConfigLoader::saveToFile(tmp_ini, af_cfg, srv_cfg));
+    HillClimbingConfig af_cfg2;
+    M10ServerConfig srv_cfg2;
+    assert(M10ConfigLoader::loadFromFile(tmp_ini, af_cfg2, srv_cfg2));
+    assert(srv_cfg2.camera_width == 4000 && srv_cfg2.camera_height == 3000);
+    assert(srv_cfg2.rtsp_slice_size_kb == 500);
+    std::remove(tmp_ini.c_str());
+
+    // Capture 1:1 4000x3000 hardware ROI hook calls
+    uint16_t last_x = 0, last_y = 0, last_w = 0, last_h = 0;
+    RkaiqAfAdapter::setRoiWindowHookForTesting(
+        [&](const rk_aiq_sys_ctx_t *, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+            last_x = x;
+            last_y = y;
+            last_w = w;
+            last_h = h;
+            return 0;
+        });
+
+    M10LensMotor motor;
+    M10AfStatsProvider stats_provider;
+    stats_provider.init(af_cfg, srv_cfg, nullptr);
+
+    SingleCamPipelineManager pipeline;
+    assert(pipeline.init(srv_cfg, af_cfg, &motor, &stats_provider));
+    assert(pipeline.start());
+
+    // 1:1 center ROI (2000, 1500, 512) -> (1744, 1244, 512, 512)
+    assert(pipeline.setRoi(2000, 1500, 512));
+    assert(last_x == 1744 && last_y == 1244 && last_w == 512 && last_h == 512);
+
+    // Bottom-right corner near (3900, 2900) with size 512 -> clamped to (3488, 2488, 512, 512)
+    assert(pipeline.setRoi(3900, 2900, 512));
+    assert(last_x == 3488 && last_y == 2488 && last_w == 512 && last_h == 512);
+
+    AfHttpServer server(srv_cfg, af_cfg, &motor, &stats_provider, &pipeline);
+
+    // GET /api/af/stats
+    {
+        HttpRequest req;
+        req.method = "GET";
+        req.path = "/api/af/stats";
+        req.headers["Host"] = "192.168.1.50:8088";
+        HttpResponse resp = server.dispatchRequestForTest(req);
+        assert(resp.status_code == 200);
+        auto j = nlohmann::json::parse(resp.body);
+        assert(j["single_cam"] == true);
+        assert(j["dualcam_enabled"] == false);
+        assert(j["digital_zoom_enabled"] == false);
+        assert(j["frame_w"] == 4000);
+        assert(j["frame_h"] == 3000);
+        assert(j["preview_w"] == 1280);
+        assert(j["preview_h"] == 960);
+        assert(j["rtsp_url"] == "rtsp://192.168.1.50:554/live/0");
+    }
+
+    // POST /api/af/zoom valid [1.00, 3.24] & out-of-range 400
+    {
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/api/af/zoom";
+        req.body = R"({"zoom": 2.50})";
+        HttpResponse resp = server.dispatchRequestForTest(req);
+        assert(resp.status_code == 200);
+
+        req.body = R"({"zoom": 3.25})";
+        resp = server.dispatchRequestForTest(req);
+        assert(resp.status_code == 400);
+
+        req.body = R"({"zoom": 0.99})";
+        resp = server.dispatchRequestForTest(req);
+        assert(resp.status_code == 400);
+    }
+
+    // Legacy dualcam route rejected with 400
+    {
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/api/af/dualcam/mode";
+        req.body = R"({"mode": "HYBRID"})";
+        HttpResponse resp = server.dispatchRequestForTest(req);
+        assert(resp.status_code == 400);
+    }
+
+    RkaiqAfAdapter::setRoiWindowHookForTesting(nullptr);
+    pipeline.stop();
+    std::cout << "ALL test_singlecam_contract CHECKS PASSED!\n";
+    return 0;
+}

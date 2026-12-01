@@ -1,0 +1,6 @@
+[submodule "3rd_party/rkdv_af_core"]
+	path = 3rd_party/rkdv_af_core
+	url = https://github.com/zstzstzstzsta/rkdv_af_core.git
+[submodule "3rd_party/rkdv_m10_lens"]
+	path = 3rd_party/rkdv_m10_lens
+	url = https://github.com/zstzstzstzsta/rkdv_m10_lens.git

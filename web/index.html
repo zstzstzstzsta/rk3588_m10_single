@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RK3588 单摄 4000×3000 光学变倍与智能对焦控制台</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <header class="topbar">
+        <div class="brand">
+            <h1>RK3588 单摄 4000×3000 光学变倍与智能对焦控制台</h1>
+            <span class="subtitle">E5739A + IMX586 · 纯光学变倍 1.00X~3.24X · MPP+RTSP</span>
+        </div>
+        <div class="status-pills">
+            <span id="badgeHome" class="badge badge-idle">归位: --</span>
+            <span id="badgeAf" class="badge badge-idle">AF: IDLE</span>
+            <span id="badgeCaf" class="badge badge-idle">CAF: OFF</span>
+            <span id="roiSyncStatus" class="badge badge-idle">已同步 ROI</span>
+        </div>
+    </header>
+
+    <main class="layout">
+        <section class="panel viewer-panel">
+            <div class="panel-header">
+                <h2>4:3 实时预览 (1280×960) &amp; 4000×3000 1:1 ROI</h2>
+                <div class="viewer-actions">
+                    <span id="roiCoordsDisplay" class="mono">ROI: (2000, 1500) 512×512</span>
+                    <button id="btnToggleGrid" class="btn btn-sm">网格</button>
+                    <button id="btnSnapshot" class="btn btn-sm">抓拍</button>
+                    <button id="btnSnapshotFull" class="btn btn-sm">4K抓拍</button>
+                </div>
+            </div>
+            <div class="roi-viewport-wrapper">
+                <img id="liveStream" src="/api/live/mjpeg" alt="MJPEG Live Preview">
+                <canvas id="roiCanvas" width="960" height="720"></canvas>
+            </div>
+            <div class="telemetry-bar mono">
+                <span>传感器: <strong id="valFrameSize">4000×3000</strong></span>
+                <span>倍率: <strong id="valZoom">1.00X</strong></span>
+                <span>对焦步长: <strong id="valFocusStep">-715</strong></span>
+                <span>FV: <strong id="valFv">0.00</strong></span>
+                <span>RTSP: <strong id="valRtspUrl">--</strong></span>
+            </div>
+        </section>
+
+        <aside class="sidebar">
+            <section class="panel control-card">
+                <h3>纯光学变倍 (1.00X ~ 3.24X)</h3>
+                <div class="slider-row">
+                    <input id="zoomSlider" type="range" min="1.00" max="3.24" step="0.01" value="1.00">
+                    <span id="zoomSliderVal" class="mono">1.00X</span>
+                </div>
+                <div class="preset-grid">
+                    <button class="btn btn-preset" data-zoom="1.00">1.0X</button>
+                    <button class="btn btn-preset" data-zoom="1.28">1.28X</button>
+                    <button class="btn btn-preset" data-zoom="1.50">1.5X</button>
+                    <button class="btn btn-preset" data-zoom="2.00">2.0X</button>
+                    <button class="btn btn-preset" data-zoom="2.50">2.5X</button>
+                    <button class="btn btn-preset" data-zoom="3.00">3.0X</button>
+                    <button class="btn btn-preset" data-zoom="3.24">3.24X</button>
+                </div>
+                <div class="toggle-list">
+                    <label class="toggle-item">
+                        <input id="chkParfocalTrack" type="checkbox" checked>
+                        <span>齐焦追焦 (Parfocal Tracking)</span>
+                    </label>
+                    <label class="toggle-item">
+                        <input id="chkCaf" type="checkbox" checked>
+                        <span>硬件跟焦 (CAF)</span>
+                    </label>
+                    <div class="inline-field">
+                        <label for="backlashInput">机械回差步数:</label>
+                        <input id="backlashInput" type="number" min="0" max="200" value="0">
+                        <button id="btnApplyBacklash" class="btn btn-sm">应用</button>
+                    </div>
+                </div>
+            </section>
+
+            <section class="panel control-card">
+                <h3>智能对焦 &amp; ROI (4000×3000)</h3>
+                <div class="btn-row">
+                    <button id="btnTriggerAf" class="btn btn-primary">触发对焦</button>
+                    <button id="btnAbortAf" class="btn btn-danger">中止</button>
+                    <button id="btnHome" class="btn">归位</button>
+                </div>
+                <div class="btn-row">
+                    <button class="btn btn-step" data-delta="-50">-50</button>
+                    <button class="btn btn-step" data-delta="-10">-10</button>
+                    <button class="btn btn-step" data-delta="10">+10</button>
+                    <button class="btn btn-step" data-delta="50">+50</button>
+                </div>
+                <div class="inline-field">
+                    <label for="roiSizeInput">ROI 尺寸 (128~1600):</label>
+                    <input id="roiSizeInput" type="number" min="128" max="1600" step="2" value="512">
+                    <span id="valRoiSizeSidebar" class="mono">512 × 512</span>
+                </div>
+                <div class="btn-row">
+                    <button id="btnApplyRoiSize" class="btn btn-sm">更新尺寸</button>
+                    <button id="btnCenterRoi" class="btn btn-sm">重置中心 (2000,1500)</button>
+                </div>
+            </section>
+
+            <section class="panel control-card">
+                <h3>运行日志</h3>
+                <div id="logBox" class="log-box mono"></div>
+            </section>
+        </aside>
+    </main>
+
+    <script src="js/app_state.js"></script>
+    <script src="js/stream_viewer.js"></script>
+    <script src="js/main.js"></script>
+</body>
+</html>

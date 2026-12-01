@@ -1,0 +1,11 @@
+build/
+build-*/
+.vscode/
+.worktrees/
+*.o
+*.a
+*.so
+compile_commands.json
+logs/
+captures/
+*.csv

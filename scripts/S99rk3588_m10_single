@@ -1,0 +1,334 @@
+#!/bin/sh
+# ==============================================================================
+# RK3588 M10 AF - Buildroot SysVinit service script
+#
+# Target platform: LubanCat RK3588 / Buildroot Linux (BusyBox SysVinit).
+#   * no systemd, no systemctl, no sudo  -> this script never calls them
+#   * POSIX /bin/sh only (no bashisms: no [[ ]], no arrays, no $BASH_SOURCE)
+#
+# Usage:
+#   S99rk3588_m10_single start | stop | restart | status
+#
+# Exit codes:
+#   0  success (for `status`: service is running)
+#   1  operation failed
+#   2  invalid usage
+#   3  `status` only: service is not running
+#
+# Optional environment overrides:
+#   DAEMON    full path of the server binary
+#   WORKDIR   working directory of the daemon
+#   PIDFILE   pid file path
+#   CONFIG    configuration file handed to the daemon via --config
+#   LOGFILE   stdout/stderr log file
+# ==============================================================================
+
+NAME="rk3588_m10_single"
+
+WORKDIR="${WORKDIR:-/userdata/rk3588_m10_single}"
+PIDFILE="${PIDFILE:-/var/run/rk3588_m10_single.pid}"
+CONFIG="${CONFIG:-${WORKDIR}/af_config.ini}"
+LOGFILE="${LOGFILE:-${WORKDIR}/logs/rk3588_m10_single.log}"
+
+# Graceful stop budget in seconds before SIGKILL is issued.
+STOP_TIMEOUT="${STOP_TIMEOUT:-5}"
+
+# Budget for the daemon to take the librkaiq AIQ flock (/tmp/aiq0.lock,
+# /tmp/aiq1.lock). If it is still blocked after this, the start is treated as
+# failed and the daemon is relaunched (see LOCK_START_ATTEMPTS).
+LOCK_WAIT_TIMEOUT="${LOCK_WAIT_TIMEOUT:-15}"
+LOCK_START_ATTEMPTS="${LOCK_START_ATTEMPTS:-2}"
+
+# Daemon resolution order:
+#   1. explicit DAEMON override
+#   2. ${WORKDIR}/rk3588_m10_single   (canonical name of this service)
+#   3. ${WORKDIR}/m10_single_server   (artifact name produced by scripts/build.sh)
+DAEMON="${DAEMON:-}"
+if [ -z "${DAEMON}" ]; then
+    for candidate in "${WORKDIR}/rk3588_m10_single" "${WORKDIR}/m10_single_server"; do
+        if [ -x "${candidate}" ]; then
+            DAEMON="${candidate}"
+            break
+        fi
+    done
+fi
+if [ -z "${DAEMON}" ]; then
+    DAEMON="${WORKDIR}/rk3588_m10_single"
+fi
+DAEMON_NAME="$(basename "${DAEMON}")"
+
+log() {
+    echo "[${NAME}] $*"
+}
+
+# This daemon owns the ISP in-process (RKAIQ ISP Owner mode) and takes the
+# /tmp/aiq0.lock and /tmp/aiq1.lock flocks inside librkaiq. The OEM
+# rkaiq_3A_server daemon takes the same locks; if it is alive when we start,
+# our AIQ init blocks on flock() indefinitely -- no frames, no stats, and only
+# rebooting the board appears to "fix" it. Clear it out before launching, so a
+# plain service restart is always enough.
+release_oem_3a_daemon() {
+    _n="$(pgrep -f rkaiq_3A_server 2>/dev/null | wc -l)"
+    [ "${_n}" -gt 0 ] || return 0
+
+    log "stopping OEM rkaiq_3A_server (it holds /tmp/aiq*.lock)"
+    killall rkaiq_3A_server 2>/dev/null || true
+
+    _i=0
+    while [ "${_i}" -lt 3 ]; do
+        pgrep -f rkaiq_3A_server >/dev/null 2>&1 || return 0
+        sleep 1
+        _i=$((_i + 1))
+    done
+    killall -9 rkaiq_3A_server 2>/dev/null || true
+    sleep 1
+    pgrep -f rkaiq_3A_server >/dev/null 2>&1 && log "WARN: rkaiq_3A_server still alive"
+    return 0
+}
+
+# Lock hardware performance governors (CPU, Devfreq / DMC, NPU, GPU, VENC)
+# for deterministic latency and maximum frame processing performance.
+set_performance_mode() {
+    log "locking CPU and devfreq governors to performance"
+    for _gov in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+        [ -f "${_gov}" ] && echo performance > "${_gov}" 2>/dev/null || true
+    done
+    for _dev in /sys/class/devfreq/*; do
+        if [ -d "${_dev}" ] && [ -f "${_dev}/governor" ]; then
+            echo performance > "${_dev}/governor" 2>/dev/null || true
+        fi
+    done
+}
+
+# True while the daemon is parked in flock() inside librkaiq, i.e. it has not
+# obtained the AIQ lock yet and will never bring any camera up on its own.
+aiq_lock_stuck() {
+    _p="$1"
+    [ -n "${_p}" ] || return 1
+    [ -r "/proc/${_p}/wchan" ] || return 1
+    case "$(cat "/proc/${_p}/wchan" 2>/dev/null)" in
+        *locks_lock_inode_wait*) return 0 ;;
+    esac
+    return 1
+}
+
+launch_daemon() {
+    if command -v nohup >/dev/null 2>&1; then
+        nohup "${DAEMON}" --config "${CONFIG}" >> "${LOGFILE}" 2>&1 < /dev/null &
+    else
+        "${DAEMON}" --config "${CONFIG}" >> "${LOGFILE}" 2>&1 < /dev/null &
+    fi
+}
+
+# A pid is usable only when it is numeric and /proc/<pid> still exists.
+pid_alive() {
+    _p="$1"
+    [ -n "${_p}" ] || return 1
+    case "${_p}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -d "/proc/${_p}" ]
+}
+
+read_pidfile() {
+    [ -f "${PIDFILE}" ] || return 1
+    _pid="$(cat "${PIDFILE}" 2>/dev/null)"
+    [ -n "${_pid}" ] || return 1
+    printf '%s' "${_pid}"
+}
+
+# Fallback detection: the daemon may have been started by deploy.sh
+# (which keeps its own pid file under ${WORKDIR}), so scan /proc as well.
+find_running_pid() {
+    for _d in /proc/[0-9]*; do
+        [ -r "${_d}/comm" ] || continue
+        _comm="$(cat "${_d}/comm" 2>/dev/null)"
+        case "${_comm}" in
+            "${DAEMON_NAME}"|m10_single_server|rk3588_m10_single)
+                _pid="${_d#/proc/}"
+                pid_alive "${_pid}" || continue
+                printf '%s' "${_pid}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+running_pid() {
+    if _pid="$(read_pidfile)"; then
+        if pid_alive "${_pid}"; then
+            printf '%s' "${_pid}"
+            return 0
+        fi
+    fi
+    find_running_pid
+}
+
+do_start() {
+    _pid="$(running_pid)"
+    if [ -n "${_pid}" ]; then
+        echo "${_pid}" > "${PIDFILE}" 2>/dev/null || true
+        log "already running (pid ${_pid})"
+        return 0
+    fi
+
+    rm -f "${PIDFILE}" 2>/dev/null || true
+
+    # Must happen before the daemon starts: the AIQ lock is not ours to share.
+    release_oem_3a_daemon
+
+    # Lock CPU and devfreq clocks to maximum performance for predictable AF latency.
+    set_performance_mode
+
+    if [ ! -x "${DAEMON}" ]; then
+        log "ERROR: daemon not found or not executable: ${DAEMON}"
+        return 1
+    fi
+    if [ ! -d "${WORKDIR}" ]; then
+        mkdir -p "${WORKDIR}" 2>/dev/null || true
+    fi
+    mkdir -p "$(dirname "${LOGFILE}")" 2>/dev/null || true
+    mkdir -p "$(dirname "${PIDFILE}")" 2>/dev/null || true
+
+    cd "${WORKDIR}" || {
+        log "ERROR: cannot enter working directory ${WORKDIR}"
+        return 1
+    }
+
+    _attempt=0
+    while [ "${_attempt}" -lt "${LOCK_START_ATTEMPTS}" ]; do
+        _attempt=$((_attempt + 1))
+
+        launch_daemon
+        _pid="$!"
+        echo "${_pid}" > "${PIDFILE}" 2>/dev/null || true
+
+        # The daemon must survive the launch, otherwise roll the pid file back.
+        _i=0
+        while [ "${_i}" -lt 2 ]; do
+            pid_alive "${_pid}" || break
+            sleep 1
+            _i=$((_i + 1))
+        done
+
+        if ! pid_alive "${_pid}"; then
+            log "ERROR: daemon failed to start, see ${LOGFILE}"
+            rm -f "${PIDFILE}" 2>/dev/null || true
+            tail -n 20 "${LOGFILE}" 2>/dev/null || true
+            if [ "${_attempt}" -lt "${LOCK_START_ATTEMPTS}" ]; then
+                release_oem_3a_daemon
+                continue
+            fi
+            return 1
+        fi
+
+        # Give it the full lock budget before calling the start a failure.
+        if aiq_lock_stuck "${_pid}"; then
+            _i=0
+            while [ "${_i}" -lt "${LOCK_WAIT_TIMEOUT}" ]; do
+                aiq_lock_stuck "${_pid}" || break
+                sleep 1
+                _i=$((_i + 1))
+            done
+        fi
+
+        if pid_alive "${_pid}" && ! aiq_lock_stuck "${_pid}"; then
+            log "started (pid ${_pid})"
+            return 0
+        fi
+
+        log "AIQ lock not acquired within ${LOCK_WAIT_TIMEOUT}s, restarting the daemon"
+        kill -TERM "${_pid}" 2>/dev/null || true
+        _i=0
+        while [ "${_i}" -lt 3 ]; do
+            pid_alive "${_pid}" || break
+            sleep 1
+            _i=$((_i + 1))
+        done
+        pid_alive "${_pid}" && kill -KILL "${_pid}" 2>/dev/null || true
+        rm -f "${PIDFILE}" 2>/dev/null || true
+        release_oem_3a_daemon
+
+        if [ "${_attempt}" -ge "${LOCK_START_ATTEMPTS}" ]; then
+            log "ERROR: AIQ lock still unavailable after ${LOCK_START_ATTEMPTS} attempts"
+            return 1
+        fi
+    done
+    return 1
+}
+
+do_stop() {
+    _pid="$(running_pid)"
+    if [ -z "${_pid}" ]; then
+        rm -f "${PIDFILE}" 2>/dev/null || true
+        log "not running"
+        return 0
+    fi
+
+    kill -TERM "${_pid}" 2>/dev/null || true
+
+    _i=0
+    while [ "${_i}" -lt "${STOP_TIMEOUT}" ]; do
+        pid_alive "${_pid}" || break
+        sleep 1
+        _i=$((_i + 1))
+    done
+
+    if pid_alive "${_pid}"; then
+        log "graceful stop timed out after ${STOP_TIMEOUT}s, sending SIGKILL"
+        kill -KILL "${_pid}" 2>/dev/null || true
+        _i=0
+        while [ "${_i}" -lt 2 ]; do
+            pid_alive "${_pid}" || break
+            sleep 1
+            _i=$((_i + 1))
+        done
+    fi
+
+    rm -f "${PIDFILE}" 2>/dev/null || true
+    if pid_alive "${_pid}"; then
+        log "ERROR: process ${_pid} is still alive"
+        return 1
+    fi
+    log "stopped (pid ${_pid})"
+    return 0
+}
+
+do_status() {
+    _pid="$(running_pid)"
+    if [ -n "${_pid}" ]; then
+        echo "${_pid}" > "${PIDFILE}" 2>/dev/null || true
+        log "running (pid ${_pid})"
+        return 0
+    fi
+    rm -f "${PIDFILE}" 2>/dev/null || true
+    log "not running"
+    return 3
+}
+
+do_restart() {
+    do_stop || return 1
+    do_start
+}
+
+case "${1:-}" in
+    start)
+        do_start
+        ;;
+    stop)
+        do_stop
+        ;;
+    restart)
+        do_restart
+        ;;
+    status)
+        do_status
+        ;;
+    *)
+        echo "Usage: $(basename "$0") {start|stop|restart|status}" >&2
+        exit 2
+        ;;
+esac
+
+exit $?

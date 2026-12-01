@@ -1,0 +1,166 @@
+#pragma once
+
+#include "af_types.hpp"
+#include "caf_service.hpp"
+#include "hill_climbing_af.hpp"
+#include "m10_af_stats_provider.hpp"
+#include "m10_config_loader.hpp"
+
+#include <rkdv_m10_lens/m10_lens_motor.hpp>
+#include <rkdv_m10_lens/m10_zoom_tracking.hpp>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace rkdv {
+namespace media {
+class MppRtspEncoder;
+} // namespace media
+} // namespace rkdv
+
+namespace rkdv {
+namespace af {
+
+enum class HomeState {
+    IDLE = 0,
+    HOMING = 1,
+    READY = 2,
+    FAILED = 3
+};
+
+class SingleCamPipelineManager {
+public:
+    using MjpegCallback = std::function<void(const std::vector<uint8_t> &)>;
+
+    SingleCamPipelineManager();
+    ~SingleCamPipelineManager();
+
+    SingleCamPipelineManager(const SingleCamPipelineManager &) = delete;
+    SingleCamPipelineManager &operator=(const SingleCamPipelineManager &) = delete;
+
+    bool init(const M10ServerConfig &srv_cfg,
+              const HillClimbingConfig &af_cfg,
+              M10LensMotor *motor,
+              M10AfStatsProvider *stats_provider);
+
+    bool start();
+    void stop();
+
+    bool isRunning() const { return running_.load(); }
+
+    // Optical zoom [min_zoom_mag, max_zoom_mag] (pure optical, zero digital zoom)
+    bool setTargetZoom(float mag);
+    float getCurrentZoom() const { return current_zoom_mag_.load(); }
+    float getTargetZoom() const { return target_zoom_mag_.load(); }
+    bool isZooming() const { return zooming_.load(); }
+
+    // 4000x3000 1:1 hardware ROI
+    bool setRoi(int cx, int cy, int size);
+    void getRoi(int &cx, int &cy, int &size) const;
+
+    // Autofocus & CAF
+    bool triggerAf(bool force_global = false);
+    void abortAf();
+    AfState getAfState() const;
+    float getLastBestFv() const { return last_best_fv_.load(); }
+    bool isPostZoomAfPending() const { return post_zoom_af_pending_.load(); }
+
+    CafService &cafService() { return caf_service_; }
+    const CafService &cafService() const { return caf_service_; }
+
+    // Homing status
+    HomeState getHomeState() const { return static_cast<HomeState>(home_state_.load()); }
+    std::string getHomeStateName() const;
+    bool triggerHome();
+
+    // Preview MJPEG & Snapshot
+    void registerMjpegCallback(MjpegCallback cb);
+    void setMjpegClientCount(int count);
+    bool captureJpegSnapshot(std::vector<uint8_t> &out_jpeg, bool fullres = false);
+
+    // Config updates
+    void updateAfConfig(const HillClimbingConfig &af_cfg);
+    HillClimbingConfig getAfConfig() const;
+    const M10ServerConfig &getServerConfig() const { return srv_cfg_; }
+
+    void setParfocalTrackEnabled(bool enabled) { parfocal_track_enabled_.store(enabled); }
+    bool isParfocalTrackEnabled() const { return parfocal_track_enabled_.load(); }
+
+    uint64_t getFrameCount() const { return frame_count_.load(); }
+    double getCaptureFps() const { return capture_fps_.load(); }
+
+private:
+    void captureLoop();
+    void motorWorkerLoop();
+    void runHomeSequence();
+    void runAfTask(bool force_global, bool post_zoom_fast);
+    bool encodeJpegFromFd(int src_fd, int src_w, int src_h, int dst_w, int dst_h,
+                          int quality, std::vector<uint8_t> &out_jpeg);
+
+    M10ServerConfig srv_cfg_;
+    HillClimbingConfig af_cfg_;
+    mutable std::mutex cfg_mutex_;
+
+    M10LensMotor *motor_{nullptr};
+    M10AfStatsProvider *stats_provider_{nullptr};
+    CafService caf_service_;
+
+#ifdef M10_SINGLE_HAVE_HW_MEDIA
+    std::unique_ptr<media::MppRtspEncoder> rtsp_encoder_;
+#endif
+    std::unique_ptr<HillClimbingAf> af_engine_;
+
+    struct rk_aiq_sys_ctx_s *aiq_ctx_{nullptr};
+    void *vi_ctx_{nullptr};
+
+    std::thread capture_thread_;
+    std::thread motor_thread_;
+    std::thread home_thread_;
+    std::thread af_thread_;
+
+    std::atomic<bool> running_{false};
+    std::atomic<int> home_state_{static_cast<int>(HomeState::IDLE)};
+
+    std::atomic<float> current_zoom_mag_{1.00f};
+    std::atomic<float> target_zoom_mag_{1.00f};
+    std::atomic<bool> zooming_{false};
+    std::atomic<bool> parfocal_track_enabled_{true};
+    std::atomic<bool> post_zoom_af_pending_{false};
+    std::atomic<bool> af_busy_{false};
+    std::atomic<bool> af_abort_req_{false};
+    std::atomic<float> last_best_fv_{0.0f};
+
+    std::mutex zoom_mutex_;
+    std::condition_variable zoom_cv_;
+    bool zoom_req_pending_{false};
+
+    mutable std::mutex roi_mutex_;
+    int roi_cx_{2000};
+    int roi_cy_{1500};
+    int roi_size_{512};
+
+    std::mutex mjpeg_cb_mutex_;
+    MjpegCallback mjpeg_cb_;
+    std::atomic<int> mjpeg_client_count_{0};
+
+    std::mutex snap_mutex_;
+    std::condition_variable snap_cv_;
+    bool snap_requested_{false};
+    bool snap_fullres_{false};
+    bool snap_ready_{false};
+    std::vector<uint8_t> snap_buffer_;
+
+    std::mutex af_mutex_;
+    std::atomic<uint64_t> frame_count_{0};
+    std::atomic<double> capture_fps_{0.0};
+};
+
+} // namespace af
+} // namespace rkdv
