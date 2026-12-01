@@ -123,6 +123,7 @@ if(M10_ENABLE_RKAIQ AND RKAIQ_STATS_HEADER)
     target_sources(m10_single_media PRIVATE
         src/media/stream_video_out.c
         src/media/mpp_rtsp_encoder.cpp
+        src/media/rockit_jpeg_venc.cpp
         src/media/singlecam_pipeline_manager.cpp
     )
     target_compile_definitions(m10_single_media PUBLIC M10_SINGLE_HAVE_HW_MEDIA=1)

@@ -3,17 +3,13 @@
 #include "mpp_rtsp_encoder.hpp"
 #include "mpp_rtsp_packetizer.hpp"
 #include "rkaiq_af_adapter.hpp"
+#include "rockit_jpeg_venc.hpp"
 #include "stream_video_out.h"
 #include "three_point_apex_af.hpp"
 
 #include <rk_aiq_user_api2_sysctl.h>
 #include <im2d.h>
 #include <rga.h>
-#include <rockchip/mpp_buffer.h>
-#include <rockchip/mpp_frame.h>
-#include <rockchip/mpp_packet.h>
-#include <rockchip/rk_mpi.h>
-#include <rockchip/rk_venc_cmd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -70,27 +66,17 @@ VI_buffer_t *drainLatestV4l2Buf(VI_stream_context_t *vi) {
 } // namespace
 
 struct SingleCamPipelineManager::JpegHwState {
-    MppCtx ctx{nullptr};
-    MppApi *mpi{nullptr};
-    MppBufferGroup grp{nullptr};
-
-    MppBuffer preview_buf{nullptr};
+    media::RockitJpegVenc venc;
     int preview_fd{-1};
     int preview_w{0};
     int preview_h{0};
     int preview_hs{0};
     int preview_vs{0};
-
-    MppBuffer fullres_buf{nullptr};
     int fullres_fd{-1};
     int fullres_w{0};
     int fullres_h{0};
     int fullres_hs{0};
     int fullres_vs{0};
-
-    int configured_w{0};
-    int configured_h{0};
-    int configured_quality{75};
 };
 
 SingleCamPipelineManager::SingleCamPipelineManager() = default;
@@ -159,6 +145,7 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
     caf_service_.setZoomAnimatingCheck([this]() { return zooming_.load() || post_zoom_af_pending_.load(); });
     caf_service_.setZoomMagGetter([this]() { return current_zoom_mag_.load(); });
     caf_service_.setBestFvGetter([this]() { return last_best_fv_.load(); });
+    caf_service_.setEnabled(af_cfg.caf_enabled);
 
     return true;
 }
@@ -166,146 +153,39 @@ bool SingleCamPipelineManager::init(const M10ServerConfig &srv_cfg,
 bool SingleCamPipelineManager::initPersistentJpegEncoder() {
     jpeg_hw_ = std::make_unique<JpegHwState>();
     const M10ServerConfig cfg = getServerConfig();
-
+    if (!jpeg_hw_->venc.init(cfg.preview_width, cfg.preview_height,
+                             cfg.camera_width, cfg.camera_height, cfg.jpeg_quality)) {
+        jpeg_hw_.reset();
+        return false;
+    }
+    jpeg_hw_->preview_fd = jpeg_hw_->venc.previewFd();
     jpeg_hw_->preview_w = cfg.preview_width;
     jpeg_hw_->preview_h = cfg.preview_height;
-    jpeg_hw_->preview_hs = media::align16(cfg.preview_width);
-    jpeg_hw_->preview_vs = media::align16(cfg.preview_height);
-
+    jpeg_hw_->preview_hs = jpeg_hw_->venc.previewHs();
+    jpeg_hw_->preview_vs = jpeg_hw_->venc.previewVs();
+    jpeg_hw_->fullres_fd = jpeg_hw_->venc.fullresFd();
     jpeg_hw_->fullres_w = cfg.camera_width;
     jpeg_hw_->fullres_h = cfg.camera_height;
-    jpeg_hw_->fullres_hs = media::align16(cfg.camera_width);
-    jpeg_hw_->fullres_vs = media::align16(cfg.camera_height);
-    jpeg_hw_->configured_w = jpeg_hw_->preview_w;
-    jpeg_hw_->configured_h = jpeg_hw_->preview_h;
-    jpeg_hw_->configured_quality = std::clamp(cfg.jpeg_quality, 10, 99);
-
-    if (mpp_buffer_group_get_internal(&jpeg_hw_->grp, MPP_BUFFER_TYPE_DRM) != MPP_OK || !jpeg_hw_->grp) {
-        std::cerr << "[SingleCam] Persistent JPEG buffer group init failed\n";
-        deinitPersistentJpegEncoder();
-        return false;
-    }
-
-    const size_t prev_bytes = media::nv12AlignedBufferSize(jpeg_hw_->preview_w, jpeg_hw_->preview_h);
-    if (mpp_buffer_get(jpeg_hw_->grp, &jpeg_hw_->preview_buf, prev_bytes) != MPP_OK || !jpeg_hw_->preview_buf) {
-        std::cerr << "[SingleCam] Persistent preview JPEG buffer alloc failed\n";
-        deinitPersistentJpegEncoder();
-        return false;
-    }
-    jpeg_hw_->preview_fd = mpp_buffer_get_fd(jpeg_hw_->preview_buf);
-
-    const size_t full_bytes = media::nv12AlignedBufferSize(jpeg_hw_->fullres_w, jpeg_hw_->fullres_h);
-    if (mpp_buffer_get(jpeg_hw_->grp, &jpeg_hw_->fullres_buf, full_bytes) != MPP_OK || !jpeg_hw_->fullres_buf) {
-        std::cerr << "[SingleCam] Persistent fullres JPEG buffer alloc failed\n";
-        deinitPersistentJpegEncoder();
-        return false;
-    }
-    jpeg_hw_->fullres_fd = mpp_buffer_get_fd(jpeg_hw_->fullres_buf);
-
-    if (mpp_create(&jpeg_hw_->ctx, &jpeg_hw_->mpi) != MPP_OK || !jpeg_hw_->ctx || !jpeg_hw_->mpi) {
-        std::cerr << "[SingleCam] Persistent JPEG mpp_create failed\n";
-        deinitPersistentJpegEncoder();
-        return false;
-    }
-    if (mpp_init(jpeg_hw_->ctx, MPP_CTX_ENC, MPP_VIDEO_CodingMJPEG) != MPP_OK) {
-        std::cerr << "[SingleCam] Persistent JPEG mpp_init failed\n";
-        deinitPersistentJpegEncoder();
-        return false;
-    }
-
-    MppEncCfg enc_cfg = nullptr;
-    mpp_enc_cfg_init(&enc_cfg);
-    mpp_enc_cfg_set_s32(enc_cfg, "prep:width", jpeg_hw_->preview_w);
-    mpp_enc_cfg_set_s32(enc_cfg, "prep:height", jpeg_hw_->preview_h);
-    mpp_enc_cfg_set_s32(enc_cfg, "prep:hor_stride", jpeg_hw_->preview_hs);
-    mpp_enc_cfg_set_s32(enc_cfg, "prep:ver_stride", jpeg_hw_->preview_vs);
-    mpp_enc_cfg_set_s32(enc_cfg, "prep:format", MPP_FMT_YUV420SP);
-    mpp_enc_cfg_set_s32(enc_cfg, "jpeg:q_factor", jpeg_hw_->configured_quality);
-    MPP_RET ret = jpeg_hw_->mpi->control(jpeg_hw_->ctx, MPP_ENC_SET_CFG, enc_cfg);
-    mpp_enc_cfg_deinit(enc_cfg);
-    if (ret != MPP_OK) {
-        std::cerr << "[SingleCam] Persistent JPEG MPP_ENC_SET_CFG failed: " << ret << "\n";
-        deinitPersistentJpegEncoder();
-        return false;
-    }
+    jpeg_hw_->fullres_hs = jpeg_hw_->venc.fullresHs();
+    jpeg_hw_->fullres_vs = jpeg_hw_->venc.fullresVs();
     return true;
 }
 
 void SingleCamPipelineManager::deinitPersistentJpegEncoder() {
     if (!jpeg_hw_) return;
-    if (jpeg_hw_->ctx) {
-        if (jpeg_hw_->mpi) {
-            jpeg_hw_->mpi->reset(jpeg_hw_->ctx);
-        }
-        mpp_destroy(jpeg_hw_->ctx);
-        jpeg_hw_->ctx = nullptr;
-        jpeg_hw_->mpi = nullptr;
-    }
-    if (jpeg_hw_->preview_buf) {
-        mpp_buffer_put(jpeg_hw_->preview_buf);
-        jpeg_hw_->preview_buf = nullptr;
-    }
-    if (jpeg_hw_->fullres_buf) {
-        mpp_buffer_put(jpeg_hw_->fullres_buf);
-        jpeg_hw_->fullres_buf = nullptr;
-    }
-    if (jpeg_hw_->grp) {
-        mpp_buffer_group_put(jpeg_hw_->grp);
-        jpeg_hw_->grp = nullptr;
-    }
+    jpeg_hw_->venc.deinit();
     jpeg_hw_.reset();
 }
 
-bool SingleCamPipelineManager::encodeJpegSlot(void *mpp_buf_ptr, int w, int h, int hs, int vs,
+bool SingleCamPipelineManager::encodeJpegSlot(void *mb_blk_ptr, int w, int h, int hs, int vs,
                                               int quality, std::vector<uint8_t> &out_jpeg) {
-    if (!jpeg_hw_ || !jpeg_hw_->ctx || !jpeg_hw_->mpi || !mpp_buf_ptr) {
-        return false;
-    }
-    MppBuffer mpp_buf = static_cast<MppBuffer>(mpp_buf_ptr);
-    const int clean_q = std::clamp(quality, 10, 99);
-
-    if (jpeg_hw_->configured_w != w || jpeg_hw_->configured_h != h || jpeg_hw_->configured_quality != clean_q) {
-        MppEncCfg enc_cfg = nullptr;
-        mpp_enc_cfg_init(&enc_cfg);
-        mpp_enc_cfg_set_s32(enc_cfg, "prep:width", w);
-        mpp_enc_cfg_set_s32(enc_cfg, "prep:height", h);
-        mpp_enc_cfg_set_s32(enc_cfg, "prep:hor_stride", hs);
-        mpp_enc_cfg_set_s32(enc_cfg, "prep:ver_stride", vs);
-        mpp_enc_cfg_set_s32(enc_cfg, "prep:format", MPP_FMT_YUV420SP);
-        mpp_enc_cfg_set_s32(enc_cfg, "jpeg:q_factor", clean_q);
-        MPP_RET cfg_ret = jpeg_hw_->mpi->control(jpeg_hw_->ctx, MPP_ENC_SET_CFG, enc_cfg);
-        mpp_enc_cfg_deinit(enc_cfg);
-        if (cfg_ret != MPP_OK) return false;
-        jpeg_hw_->configured_w = w;
-        jpeg_hw_->configured_h = h;
-        jpeg_hw_->configured_quality = clean_q;
-    }
-
-    MppFrame frame = nullptr;
-    mpp_frame_init(&frame);
-    mpp_frame_set_buffer(frame, mpp_buf);
-    mpp_frame_set_fmt(frame, MPP_FMT_YUV420SP);
-    mpp_frame_set_width(frame, w);
-    mpp_frame_set_height(frame, h);
-    mpp_frame_set_hor_stride(frame, hs);
-    mpp_frame_set_ver_stride(frame, vs);
-    mpp_frame_set_eos(frame, 0);
-
-    bool ok = false;
-    if (jpeg_hw_->mpi->encode_put_frame(jpeg_hw_->ctx, frame) == MPP_OK) {
-        MppPacket pkt = nullptr;
-        if (jpeg_hw_->mpi->encode_get_packet(jpeg_hw_->ctx, &pkt) == MPP_OK && pkt) {
-            const uint8_t *ptr = static_cast<const uint8_t *>(mpp_packet_get_pos(pkt));
-            const size_t len = mpp_packet_get_length(pkt);
-            if (ptr && len > 0) {
-                out_jpeg.assign(ptr, ptr + len);
-                ok = true;
-            }
-            mpp_packet_deinit(&pkt);
-        }
-    }
-    mpp_frame_deinit(&frame);
-    return ok;
+    (void)mb_blk_ptr;
+    (void)hs;
+    (void)vs;
+    (void)quality;
+    if (!jpeg_hw_) return false;
+    const bool fullres = (w == jpeg_hw_->fullres_w && h == jpeg_hw_->fullres_h);
+    return jpeg_hw_->venc.encode(fullres, out_jpeg);
 }
 
 bool SingleCamPipelineManager::start() {
@@ -803,12 +683,11 @@ void SingleCamPipelineManager::jpegWorkerLoop() {
 
             if (jpeg_hw_) {
                 const M10ServerConfig cfg = getServerConfig();
-                MppBuffer buf = fullres ? jpeg_hw_->fullres_buf : jpeg_hw_->preview_buf;
                 const int w = fullres ? jpeg_hw_->fullres_w : jpeg_hw_->preview_w;
                 const int h = fullres ? jpeg_hw_->fullres_h : jpeg_hw_->preview_h;
                 const int hs = fullres ? jpeg_hw_->fullres_hs : jpeg_hw_->preview_hs;
                 const int vs = fullres ? jpeg_hw_->fullres_vs : jpeg_hw_->preview_vs;
-                encodeJpegSlot(buf, w, h, hs, vs, cfg.jpeg_quality, jpeg);
+                encodeJpegSlot(nullptr, w, h, hs, vs, cfg.jpeg_quality, jpeg);
             }
         }
 

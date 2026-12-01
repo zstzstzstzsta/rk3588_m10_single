@@ -149,6 +149,7 @@ bool MppRtspEncoder::initEncoder() {
 
     MppEncCfg cfg = nullptr;
     mpp_enc_cfg_init(&cfg);
+    mpp_mpi_->control(mpp_ctx_, MPP_ENC_GET_CFG, cfg);
 
     mpp_enc_cfg_set_s32(cfg, "prep:width", cfg_.width);
     mpp_enc_cfg_set_s32(cfg, "prep:height", cfg_.height);
@@ -254,7 +255,6 @@ bool MppRtspEncoder::initEncoder() {
             std::memcpy(header_cache_.data(), mpp_packet_get_pos(extra_pkt), extra_len);
             std::cout << "[MPP_RTSP] Header (" << cfg_.codec << ") cached: " << extra_len << " bytes\n";
         }
-        mpp_packet_deinit(&extra_pkt);
     }
 
     {

@@ -9,15 +9,25 @@
 
 #include <atomic>
 #include <csignal>
+#include <execinfo.h>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 std::atomic<bool> g_stop_requested{false};
 
 void onSignal(int) {
     g_stop_requested.store(true);
+}
+
+void onCrashSignal(int sig) {
+    void *frames[32];
+    int n = ::backtrace(frames, 32);
+    std::cerr << "\n[CRASH] Caught signal " << sig << ", backtrace:\n";
+    ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    std::_Exit(128 + sig);
 }
 } // namespace
 
@@ -43,6 +53,8 @@ int main(int argc, char *argv[]) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
     std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGSEGV, onCrashSignal);
+    std::signal(SIGABRT, onCrashSignal);
 
     rkdv::af::M10LensMotor motor;
     motor.setTravelRange(af_cfg.min_step, af_cfg.max_step);
