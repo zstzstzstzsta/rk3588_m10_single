@@ -3,34 +3,34 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>RK3588 单摄 4000×3000 光学变倍与智能对焦控制台</title>
+    <title>变焦模组控制台</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
+    <div id="bootLoadingOverlay" class="boot-overlay">
+        <div class="spinner" aria-hidden="true"></div>
+        <div id="bootLoadingText" class="boot-overlay-text">正在连接设备并同步配置...</div>
+    </div>
+
     <header class="topbar">
         <div class="brand">
-            <h1>RK3588 单摄 4000×3000 光学变倍与智能对焦控制台</h1>
-            <span class="subtitle">E5739A + IMX586 · 纯光学变倍 1.00X~3.24X · MPP+RTSP</span>
+            <h1>变焦模组控制台</h1>
+            <span class="subtitle">1.00X~3.24X</span>
         </div>
-        <div class="status-pills">
-            <span id="badgeHome" class="badge badge-idle">归位: --</span>
-            <span id="badgeAf" class="badge badge-idle">AF: IDLE</span>
-            <span id="badgeCaf" class="badge badge-idle">CAF: OFF</span>
-            <span id="roiSyncStatus" class="badge badge-idle">已同步 ROI</span>
-            <button id="btnOpenRtspModal" class="btn btn-sm">RTSP 配置</button>
-            <button id="btnOpenNetModal" class="btn btn-sm">网络配置</button>
+        <div class="status-pills topbar-actions">
+            <button id="btnOpenRtspModal" class="btn btn-topbar">RTSP 配置</button>
+            <button id="btnOpenNetModal" class="btn btn-topbar">网络配置</button>
         </div>
     </header>
 
     <main class="layout">
         <section class="panel viewer-panel">
             <div class="panel-header">
-                <h2 id="viewerTitle">4:3 实时预览 &amp; 4000×3000 1:1 ROI</h2>
+                <h2 id="viewerTitle">实时预览</h2>
                 <div class="viewer-actions">
                     <span id="roiCoordsDisplay" class="mono">ROI: (2000, 1500) 1066×1066</span>
                     <button id="btnToggleGrid" class="btn btn-sm">网格</button>
-                    <button id="btnSnapshot" class="btn btn-sm">抓拍</button>
-                    <button id="btnSnapshotFull" class="btn btn-sm">4K抓拍</button>
+                    <button id="btnSnapshotFull" class="btn btn-sm">抓拍</button>
                 </div>
             </div>
             <div class="roi-viewport-wrapper">
@@ -43,12 +43,16 @@
                 <span>对焦步长: <strong id="valFocusStep">-716</strong></span>
                 <span>FV: <strong id="valFv">0.00</strong></span>
                 <span>RTSP: <strong id="valRtspUrl">--</strong></span>
+                <span class="telemetry-break" aria-hidden="true"></span>
+                <span>对焦状态: <strong id="badgeAf">IDLE</strong></span>
+                <span>连续自动对焦: <strong id="badgeCaf">OFF</strong></span>
+                <span>ROI: <strong id="roiSyncStatus">已同步</strong></span>
             </div>
         </section>
 
         <aside class="sidebar">
             <section class="panel control-card">
-                <h3>纯光学变倍 (1.00X ~ 3.24X)</h3>
+                <h3>变焦设置</h3>
                 <div class="slider-row">
                     <input id="zoomSlider" type="range" min="1.00" max="3.24" step="0.01" value="1.00">
                     <span id="zoomSliderVal" class="mono">1.00X</span>
@@ -63,30 +67,24 @@
                     <button class="btn btn-preset" data-zoom="3.24">3.24X</button>
                 </div>
                 <div class="toggle-list">
-                    <label class="toggle-item">
-                        <input id="chkParfocalTrack" type="checkbox" checked>
-                        <span>齐焦追焦 (Parfocal Tracking)</span>
+                    <label class="toggle-item" title="变焦过程中自动补偿对焦位置，尽量保持画面清晰">
+                        <input id="chkParfocalTrack" type="checkbox">
+                        <span>齐焦追焦</span>
                     </label>
-                    <label class="toggle-item">
-                        <input id="chkCaf" type="checkbox" checked>
-                        <span>连续自动对焦 (CAF)</span>
+                    <label class="toggle-item" title="持续监测画面清晰度并在失焦或场景变化时自动重新对焦">
+                        <input id="chkCaf" type="checkbox">
+                        <span>连续自动对焦</span>
                     </label>
-                    <div class="inline-field">
-                        <label for="backlashInput">机械回差步数:</label>
-                        <input id="backlashInput" type="number" min="0" max="200" value="0">
-                        <button id="btnApplyBacklash" class="btn btn-sm">应用</button>
-                    </div>
                 </div>
             </section>
 
             <section class="panel control-card">
-                <h3>智能对焦 &amp; ROI (4000×3000)</h3>
-                <div class="btn-row">
+                <h3>对焦设置</h3>
+                <div class="btn-grid-2">
                     <button id="btnTriggerAf" class="btn btn-primary">触发对焦</button>
-                    <button id="btnAbortAf" class="btn btn-danger">中止</button>
-                    <button id="btnHome" class="btn">归位</button>
+                    <button id="btnHome" class="btn">初始化</button>
                 </div>
-                <div class="btn-row">
+                <div class="btn-grid-4">
                     <button class="btn btn-step" data-delta="-50">-50</button>
                     <button class="btn btn-step" data-delta="-10">-10</button>
                     <button class="btn btn-step" data-delta="10">+10</button>
@@ -102,17 +100,17 @@
                     <input id="roiSizeInput" type="number" min="128" max="1600" step="2" value="1066">
                     <span id="valRoiSizeSidebar" class="mono">1066 × 1066</span>
                 </div>
-                <div class="btn-row">
-                    <button id="btnApplyRoiSize" class="btn btn-sm">更新尺寸</button>
-                    <button id="btnCenterRoi" class="btn btn-sm">重置中心 (2000,1500)</button>
+                <div class="btn-grid-2">
+                    <button id="btnApplyRoiSize" class="btn btn-sm">更新ROI</button>
+                    <button id="btnCenterRoi" class="btn btn-sm">重置中心</button>
                 </div>
-                <label class="toggle-item" style="margin-top:4px;font-size:0.84rem;">
-                    <input id="chkRoiAeSync" type="checkbox" checked>
-                    <span>ROI 联动测光 (AE)</span>
+                <label class="toggle-item" style="margin-top:4px;font-size:0.84rem;" title="将自动曝光（AE）测光区域与当前对焦 ROI 区域联动，优先保证目标区域曝光准确">
+                    <input id="chkRoiAeSync" type="checkbox">
+                    <span>联动自动曝光</span>
                 </label>
             </section>
 
-            <section class="panel control-card">
+            <section class="panel control-card log-card">
                 <div class="panel-header" style="margin-bottom:8px;">
                     <h3 style="margin:0;">运行日志</h3>
                     <button id="btnClearLog" class="btn btn-sm">清空</button>
@@ -280,5 +278,14 @@
     <script src="js/app_state.js"></script>
     <script src="js/stream_viewer.js"></script>
     <script src="js/main.js"></script>
+    <script>
+        setTimeout(function () {
+            if (!window.__M10_MAIN_LOADED) {
+                var txt = document.getElementById('bootLoadingText');
+                if (txt) txt.textContent = '正在等待服务就绪，即将自动重连...';
+                setTimeout(function () { window.location.reload(); }, 1000);
+            }
+        }, 2500);
+    </script>
 </body>
 </html>

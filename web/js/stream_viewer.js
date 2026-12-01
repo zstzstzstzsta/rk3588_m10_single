@@ -75,8 +75,8 @@
         drawRoiOverlay();
 
         if (elements.roiSyncStatus) {
-            elements.roiSyncStatus.className = 'badge badge-busy';
-            elements.roiSyncStatus.innerText = '同步 ROI...';
+            if (elements.roiSyncStatus.style) elements.roiSyncStatus.style.color = '#93c5fd';
+            elements.roiSyncStatus.innerText = '同步中...';
         }
         try {
             const resp = await fetch('/api/af/roi', {
@@ -90,12 +90,19 @@
                 state.roiCy = data.roi_cy;
                 state.roiSize = data.roi_size;
                 if (elements.roiSyncStatus) {
-                    elements.roiSyncStatus.className = 'badge badge-ok';
-                    elements.roiSyncStatus.innerText = '已同步 ROI';
+                    if (elements.roiSyncStatus.style) elements.roiSyncStatus.style.color = '';
+                    elements.roiSyncStatus.innerText = '已同步';
                 }
                 drawRoiOverlay();
+            } else if (elements.roiSyncStatus) {
+                if (elements.roiSyncStatus.style) elements.roiSyncStatus.style.color = '#fca5a5';
+                elements.roiSyncStatus.innerText = '同步失败';
             }
         } catch (err) {
+            if (elements.roiSyncStatus) {
+                if (elements.roiSyncStatus.style) elements.roiSyncStatus.style.color = '#fca5a5';
+                elements.roiSyncStatus.innerText = '同步失败';
+            }
             addLog('ERR', state.currentStep, state.liveFv, 'ROI update failed');
         }
     }

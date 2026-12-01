@@ -1,4 +1,5 @@
 (function () {
+    window.__M10_MAIN_LOADED = true;
     const { state, elements, addLog, appendSystemLogEntry, streamViewer } = window.M10AF;
 
     async function postJson(url, payload) {
@@ -17,23 +18,44 @@
         if (msg) el.classList.add(isErr ? 'err' : 'ok');
     }
 
+    let zoomTargetLock = null;
+
     async function setOpticalZoom(mag) {
         const z = Math.max(state.minZoom, Math.min(state.maxZoom, Number(mag) || 1.0));
+        zoomTargetLock = { target: z, until: Date.now() + 2500 };
         if (elements.zoomSlider) elements.zoomSlider.value = z.toFixed(2);
         if (elements.zoomSliderVal) elements.zoomSliderVal.innerText = `${z.toFixed(2)}X`;
         const res = await postJson('/api/af/zoom', { zoom: z });
         if (!res.ok) {
+            zoomTargetLock = null;
             addLog('ZOOM_ERR', state.currentStep, state.liveFv, res.data.error || `HTTP ${res.status}`);
         }
     }
 
     let initialRoiSynced = false;
     let initialFocusSynced = false;
+    let configSynced = false;
+    let statsSynced = false;
+    let pollFailures = 0;
+    let wasDisconnected = false;
+
+    function showBootOverlay(msg) {
+        const overlay = document.getElementById('bootLoadingOverlay');
+        const txt = document.getElementById('bootLoadingText');
+        if (txt && msg) txt.textContent = msg;
+        if (overlay) overlay.classList.remove('hidden');
+    }
+
+    function maybeHideBootOverlay() {
+        if (!configSynced || !statsSynced) return;
+        const overlay = document.getElementById('bootLoadingOverlay');
+        if (overlay) overlay.classList.add('hidden');
+    }
 
     async function syncAfConfig() {
         try {
             const resp = await fetch('/api/af/config');
-            if (!resp.ok) return;
+            if (!resp.ok) return false;
             const cfg = await resp.json();
             if (cfg.min_focus_step != null && cfg.max_focus_step != null) {
                 if (elements.absFocusLabel) {
@@ -47,14 +69,38 @@
             if (elements.chkRoiAeSync && cfg.roi_ae_sync != null) {
                 elements.chkRoiAeSync.checked = Boolean(cfg.roi_ae_sync);
             }
-        } catch (_) {}
+            configSynced = true;
+            maybeHideBootOverlay();
+            return true;
+        } catch (_) {
+            return false;
+        }
     }
 
+    let statsPolling = false;
+    let configRetryTimer = null;
+
     async function pollStats() {
+        if (statsPolling) return;
+        statsPolling = true;
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 1500) : null;
         try {
-            const resp = await fetch('/api/af/stats');
-            if (!resp.ok) return;
+            const resp = await fetch('/api/af/stats', ctrl ? { signal: ctrl.signal } : undefined);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const d = await resp.json();
+            pollFailures = 0;
+            if (wasDisconnected) {
+                wasDisconnected = false;
+                lastLogId = 0;
+                initialRoiSynced = false;
+                initialFocusSynced = false;
+                pollSystemLogs();
+                if (elements.liveStream) {
+                    elements.liveStream.src = `/api/live/mjpeg?t=${Date.now()}`;
+                }
+                ensureInitialConfig();
+            }
             state.frameW = d.frame_w || 4000;
             state.frameH = d.frame_h || 3000;
             if (!initialRoiSynced && d.roi_cx != null && d.roi_cy != null && d.roi_size != null) {
@@ -81,29 +127,44 @@
             state.cafState = d.caf_state || 'OFF';
             state.homeState = d.home_state || 'idle';
 
-            if (elements.viewerTitle && d.preview_w && d.preview_h) {
-                elements.viewerTitle.innerText = `4:3 实时预览 (${d.preview_w}×${d.preview_h}) & ${state.frameW}×${state.frameH} 1:1 ROI`;
-            }
             if (elements.valFrameSize) elements.valFrameSize.innerText = `${state.frameW}×${state.frameH}`;
             if (elements.valZoom) elements.valZoom.innerText = `${Number(state.zoomMag).toFixed(2)}X`;
             if (elements.valFocusStep) elements.valFocusStep.innerText = String(state.currentStep);
             if (elements.valFv) elements.valFv.innerText = Number(state.liveFv).toFixed(2);
             if (elements.valRtspUrl) elements.valRtspUrl.innerText = d.rtsp_url || '--';
 
-            if (elements.badgeHome) elements.badgeHome.innerText = `归位: ${state.homeState}`;
-            if (elements.badgeAf) elements.badgeAf.innerText = `AF: ${state.afState}`;
-            if (elements.badgeCaf) elements.badgeCaf.innerText = `CAF: ${state.cafState}`;
+            if (elements.badgeHome) elements.badgeHome.innerText = state.homeState;
+            if (elements.badgeAf) elements.badgeAf.innerText = state.afState;
+            if (elements.badgeCaf) elements.badgeCaf.innerText = state.cafState;
 
             if (elements.chkCaf) elements.chkCaf.checked = Boolean(d.caf_enabled);
             if (elements.chkParfocalTrack) elements.chkParfocalTrack.checked = Boolean(d.parfocal_track);
 
-            if (document.activeElement !== elements.zoomSlider && elements.zoomSlider) {
+            if (zoomTargetLock) {
+                if (Math.abs(Number(state.zoomMag) - zoomTargetLock.target) < 0.02 || Date.now() > zoomTargetLock.until) {
+                    zoomTargetLock = null;
+                }
+            }
+            if (document.activeElement !== elements.zoomSlider && !zoomTargetLock && elements.zoomSlider) {
                 elements.zoomSlider.value = Number(state.zoomMag).toFixed(2);
                 if (elements.zoomSliderVal) elements.zoomSliderVal.innerText = `${Number(state.zoomMag).toFixed(2)}X`;
             }
             streamViewer.drawRoiOverlay();
+            if (!statsSynced) {
+                statsSynced = true;
+                maybeHideBootOverlay();
+            }
         } catch (_) {
-            // ignore transient poll failure
+            pollFailures += 1;
+            if (pollFailures >= 3 && !wasDisconnected) {
+                wasDisconnected = true;
+                statsSynced = false;
+                configSynced = false;
+                showBootOverlay('设备连接已断开，正在等待重连...');
+            }
+        } finally {
+            if (timer) clearTimeout(timer);
+            statsPolling = false;
         }
     }
 
@@ -228,6 +289,9 @@
             const resp = await fetch(`/api/system/log?since=${lastLogId}&limit=100`);
             if (!resp.ok) return;
             const d = await resp.json();
+            if (d.latest_id != null && d.latest_id < lastLogId) {
+                lastLogId = 0;
+            }
             if (Array.isArray(d.lines)) {
                 for (const entry of d.lines) {
                     appendSystemLogEntry(entry);
@@ -482,7 +546,21 @@
         });
     }
 
-    syncAfConfig();
+    async function ensureInitialConfig() {
+        if (configRetryTimer) {
+            clearTimeout(configRetryTimer);
+            configRetryTimer = null;
+        }
+        const ok = await syncAfConfig();
+        if (!ok && !configRetryTimer) {
+            configRetryTimer = setTimeout(() => {
+                configRetryTimer = null;
+                ensureInitialConfig();
+            }, 500);
+        }
+    }
+
+    ensureInitialConfig();
     setInterval(pollStats, 300);
     setInterval(pollSystemLogs, 1000);
     pollStats();
