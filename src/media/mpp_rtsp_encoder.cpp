@@ -356,12 +356,18 @@ void MppRtspEncoder::pushV4l2DmaBuf(int src_dma_fd, int src_w, int src_h) {
     rga_buffer_t src = wrapbuffer_fd(src_dma_fd, src_w, src_h, RK_FORMAT_YCbCr_420_SP, src_w, src_h);
     rga_buffer_t dst = wrapbuffer_fd(slot_pool_[slot_idx].dma_fd, cfg_.width, cfg_.height,
                                      RK_FORMAT_YCbCr_420_SP, hor_stride_, ver_stride_);
-    im_rect srect{0, 0, std::min(src_w, cfg_.width), std::min(src_h, cfg_.height)};
-    im_rect drect{0, 0, cfg_.width, cfg_.height};
+    const RtspCropRect crop = computeRtspSourceCropRect(src_w, src_h, cfg_.width, cfg_.height);
 
-    IM_STATUS st = (src_w == cfg_.width && src_h == cfg_.height)
-                       ? imcopy(src, dst)
-                       : improcess(src, dst, {}, srect, drect, {}, IM_SYNC);
+    IM_STATUS st = IM_STATUS_SUCCESS;
+    if (src_w == cfg_.width && src_h == cfg_.height) {
+        st = imcopy(src, dst);
+    } else if (crop.x == 0 && crop.y == 0 && crop.w == src_w && crop.h == src_h) {
+        st = imresize(src, dst);
+    } else {
+        im_rect srect{crop.x, crop.y, crop.w, crop.h};
+        im_rect drect{0, 0, cfg_.width, cfg_.height};
+        st = improcess(src, dst, {}, srect, drect, {}, IM_SYNC);
+    }
     if (st != IM_STATUS_SUCCESS) {
         std::cerr << "[MPP_RTSP WARN] RGA copy/scale failed: " << imStrError(st) << "\n";
         std::lock_guard<std::mutex> lock(pool_mutex_);

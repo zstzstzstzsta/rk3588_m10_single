@@ -8,7 +8,9 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <ifaddrs.h>
@@ -20,6 +22,7 @@
 #include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace rkdv {
@@ -78,6 +81,245 @@ size_t parseContentLength(const std::string &hdr_block) {
         }
     }
     return 0;
+}
+
+std::string trimCopy(const std::string &s) {
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+std::string readFileFirstLine(const std::string &path) {
+    std::ifstream f(path);
+    if (!f.is_open()) return "";
+    std::string line;
+    std::getline(f, line);
+    return trimCopy(line);
+}
+
+bool isValidIpv4(const std::string &ip_str) {
+    if (ip_str.empty()) return false;
+    struct in_addr addr{};
+    return (::inet_pton(AF_INET, ip_str.c_str(), &addr) == 1);
+}
+
+std::string readDefaultGateway(const std::string &iface_name = "eth0") {
+    std::ifstream rt("/proc/net/route");
+    if (!rt.is_open()) return "";
+    std::string line;
+    if (!std::getline(rt, line)) return "";
+    while (std::getline(rt, line)) {
+        std::istringstream ss(line);
+        std::string iface, dest, gw;
+        if (!(ss >> iface >> dest >> gw)) continue;
+        if (iface != iface_name || dest != "00000000") continue;
+        char *end = nullptr;
+        const unsigned long v = std::strtoul(gw.c_str(), &end, 16);
+        if (end == gw.c_str() || (end && *end != '\0')) continue;
+        char buf[INET_ADDRSTRLEN] = {0};
+        std::snprintf(buf, sizeof(buf), "%lu.%lu.%lu.%lu",
+                      v & 0xFFul, (v >> 8) & 0xFFul, (v >> 16) & 0xFFul, (v >> 24) & 0xFFul);
+        return buf;
+    }
+    return "";
+}
+
+std::vector<std::string> readResolvConfDns() {
+    std::vector<std::string> servers;
+    std::ifstream f("/etc/resolv.conf");
+    if (!f.is_open()) return servers;
+    std::string line;
+    while (std::getline(f, line)) {
+        std::string clean = trimCopy(line);
+        if (clean.empty() || clean[0] == '#' || clean[0] == ';') continue;
+        std::istringstream ss(clean);
+        std::string key, val;
+        if (ss >> key >> val) {
+            if (key == "nameserver" && isValidIpv4(val)) {
+                servers.push_back(val);
+            }
+        }
+    }
+    return servers;
+}
+
+void readInterfaceIpv4AndMask(const std::string &target_iface,
+                              std::string &out_ip,
+                              std::string &out_mask) {
+    out_ip.clear();
+    out_mask.clear();
+    struct ifaddrs *ifap = nullptr;
+    if (::getifaddrs(&ifap) != 0 || !ifap) return;
+
+    std::string fallback_ip, fallback_mask;
+    for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0 || (ifa->ifa_flags & IFF_UP) == 0) continue;
+
+        char ip_buf[INET_ADDRSTRLEN] = {0};
+        const auto *sin = reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_addr);
+        if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf)) == nullptr) continue;
+
+        char mask_buf[INET_ADDRSTRLEN] = {0};
+        if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+            const auto *msin = reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_netmask);
+            ::inet_ntop(AF_INET, &msin->sin_addr, mask_buf, sizeof(mask_buf));
+        }
+
+        if (target_iface == ifa->ifa_name) {
+            out_ip = ip_buf;
+            out_mask = mask_buf;
+            break;
+        }
+        if (fallback_ip.empty()) {
+            fallback_ip = ip_buf;
+            fallback_mask = mask_buf;
+        }
+    }
+    ::freeifaddrs(ifap);
+    if (out_ip.empty()) {
+        out_ip = fallback_ip;
+        out_mask = fallback_mask;
+    }
+}
+
+std::string resolveNetworkInterfacesPath(bool &is_real_board_path) {
+    const char *env_path = std::getenv("RK_NET_INTERFACES_PATH");
+    if (env_path && *env_path != '\0') {
+        is_real_board_path = false;
+        return std::string(env_path);
+    }
+    if (::access("/etc/network/interfaces.d", W_OK) == 0 || ::access("/etc/network", W_OK) == 0) {
+        is_real_board_path = true;
+        return "/etc/network/interfaces.d/eth0";
+    }
+    is_real_board_path = false;
+    return "/tmp/rk_network_eth0";
+}
+
+std::string detectNetworkMode() {
+    static const char *kDhcpClients[] = {"udhcpc", "dhcpcd", "dhclient", "NetworkManager"};
+    DIR *proc = ::opendir("/proc");
+    if (proc) {
+        struct dirent *ent = nullptr;
+        while ((ent = ::readdir(proc)) != nullptr) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+            const std::string comm = readFileFirstLine(std::string("/proc/") + ent->d_name + "/comm");
+            for (const char *client : kDhcpClients) {
+                if (comm == client) {
+                    ::closedir(proc);
+                    return "dhcp";
+                }
+            }
+        }
+        ::closedir(proc);
+    }
+
+    bool dummy_real = false;
+    const std::string cfg_path = resolveNetworkInterfacesPath(dummy_real);
+    std::ifstream ifs(cfg_path);
+    if (ifs.is_open()) {
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (line.find("inet dhcp") != std::string::npos) return "dhcp";
+            if (line.find("inet static") != std::string::npos) return "static";
+        }
+    }
+    return "static";
+}
+
+bool applyNetworkConfig(bool is_dhcp,
+                        const std::string &ip,
+                        const std::string &netmask,
+                        const std::string &gateway,
+                        const std::vector<std::string> &dns_servers,
+                        std::string &err_msg) {
+    bool is_real_board_path = false;
+    const std::string target_file = resolveNetworkInterfacesPath(is_real_board_path);
+
+    std::ostringstream oss;
+    oss << "# Auto-generated by m10_single_server\n";
+    oss << "auto eth0\n";
+    if (is_dhcp) {
+        oss << "iface eth0 inet dhcp\n";
+    } else {
+        oss << "iface eth0 inet static\n";
+        oss << "    address " << ip << "\n";
+        oss << "    netmask " << netmask << "\n";
+        if (!gateway.empty()) {
+            oss << "    gateway " << gateway << "\n";
+        }
+        for (size_t i = 0; i < dns_servers.size(); ++i) {
+            oss << "    post-up echo \"nameserver " << dns_servers[i]
+                << (i == 0 ? "\" > /etc/resolv.conf\n" : "\" >> /etc/resolv.conf\n");
+        }
+    }
+
+    const size_t last_slash = target_file.find_last_of('/');
+    if (last_slash != std::string::npos) {
+        const std::string parent_dir = target_file.substr(0, last_slash);
+        struct stat st{};
+        if (::stat(parent_dir.c_str(), &st) != 0) {
+            ::mkdir(parent_dir.c_str(), 0755);
+        }
+    }
+
+    std::string tmp_file = target_file + ".writing.tmp";
+    if (is_real_board_path && target_file.find("/interfaces.d/") != std::string::npos) {
+        tmp_file = "/etc/network/.eth0_cfg.tmp";
+    }
+
+    {
+        std::ofstream ofs(tmp_file);
+        if (!ofs.is_open()) {
+            err_msg = "Cannot open file for writing: " + tmp_file;
+            return false;
+        }
+        ofs << oss.str();
+        ofs.flush();
+        if (!ofs.good()) {
+            err_msg = "Failed to write network config to " + tmp_file;
+            return false;
+        }
+    }
+
+    if (::rename(tmp_file.c_str(), target_file.c_str()) != 0) {
+        if (errno == EXDEV) {
+            std::ifstream src(tmp_file, std::ios::binary);
+            std::ofstream dst(target_file, std::ios::binary | std::ios::trunc);
+            if (src.is_open() && dst.is_open()) {
+                dst << src.rdbuf();
+                dst.flush();
+                src.close();
+                dst.close();
+                ::unlink(tmp_file.c_str());
+            } else {
+                err_msg = "Failed to copy across device to " + target_file;
+                return false;
+            }
+        } else {
+            err_msg = "Failed to rename tmp file to " + target_file + ": " + std::strerror(errno);
+            return false;
+        }
+    }
+
+    if (is_real_board_path && target_file.rfind("/etc/network/", 0) == 0) {
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            const char *net_cmd =
+                "export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH; "
+                "killall -9 udhcpc 2>/dev/null; "
+                "ip addr flush dev eth0 2>/dev/null; "
+                "ifdown -f eth0 2>/dev/null; "
+                "ifup -f eth0 2>/dev/null";
+            int rc = std::system(net_cmd);
+            (void)rc;
+        }).detach();
+    }
+
+    return true;
 }
 
 } // namespace
@@ -387,7 +629,9 @@ void AfHttpServer::registerRoutes() {
             return HttpResponse::error(409, "Motor step failed or not ready");
         }
         if (pipeline_) pipeline_->cafService().notifyManualFocus();
-        return HttpResponse::json({{"ok", true}, {"focus_step", motor_->getCurrentStep()}});
+        const int cur_step = motor_->getCurrentStep();
+        Log::get("Motor")->info("Manual step delta={} -> focus_step={}", delta, cur_step);
+        return HttpResponse::json({{"ok", true}, {"focus_step", cur_step}});
     });
 
     auto handleMoveTo = [this](const HttpRequest &req) -> HttpResponse {
@@ -404,7 +648,9 @@ void AfHttpServer::registerRoutes() {
             return HttpResponse::error(409, "Motor moveTo failed or not ready");
         }
         if (pipeline_) pipeline_->cafService().notifyManualFocus();
-        return HttpResponse::json({{"ok", true}, {"focus_step", motor_->getCurrentStep()}});
+        const int cur_step = motor_->getCurrentStep();
+        Log::get("Motor")->info("Absolute focus moveTo target={} -> focus_step={}", step, cur_step);
+        return HttpResponse::json({{"ok", true}, {"focus_step", cur_step}});
     };
     router_.addRoute("POST", "/api/af/moveto", handleMoveTo);
     router_.addRoute("POST", "/api/af/goto", handleMoveTo);
@@ -436,7 +682,10 @@ void AfHttpServer::registerRoutes() {
             {"max_focus_step", af.max_step},
             {"post_zoom_af_mode", af.post_zoom_af_mode},
             {"caf_enabled", af.caf_enabled},
+            {"roi_ae_sync", pipeline_ ? pipeline_->isRoiAeSyncEnabled() : srv_cfg_.roi_ae_sync},
             {"zoom_psum_max", srv_cfg_.zoom_psum_max},
+            {"rtsp_width", srv_cfg_.rtsp_width},
+            {"rtsp_height", srv_cfg_.rtsp_height},
             {"rtsp_codec", srv_cfg_.rtsp_codec},
             {"rtsp_bitrate_kbps", srv_cfg_.rtsp_bitrate_kbps},
             {"rtsp_slice_split", srv_cfg_.rtsp_slice_split},
@@ -458,15 +707,25 @@ void AfHttpServer::registerRoutes() {
         if (body.contains("zoom_psum_max")) {
             srv_cfg_.zoom_psum_max = std::clamp(body["zoom_psum_max"].get<int>(), 8, 36);
         }
+        bool roi_ae_changed = false;
+        bool roi_ae_val = srv_cfg_.roi_ae_sync;
+        if (body.contains("roi_ae_sync") && body["roi_ae_sync"].is_boolean()) {
+            roi_ae_val = body["roi_ae_sync"].get<bool>();
+            srv_cfg_.roi_ae_sync = roi_ae_val;
+            roi_ae_changed = true;
+        }
         af_cfg_ = af;
         if (pipeline_) {
             pipeline_->updateAfConfig(af);
             pipeline_->updateServerConfig(srv_cfg_);
+            if (roi_ae_changed) {
+                pipeline_->setRoiAeSync(roi_ae_val);
+            }
         } else if (motor_ && motor_->isPositionValid()) {
             motor_->setPsumMax(srv_cfg_.zoom_psum_max);
         }
         M10ConfigLoader::saveToFile(srv_cfg_.config_file_path, af_cfg_, srv_cfg_);
-        return HttpResponse::json({{"ok", true}});
+        return HttpResponse::json({{"ok", true}, {"roi_ae_sync", srv_cfg_.roi_ae_sync}});
     });
 
     router_.addRoute("GET", "/api/af/ranges", [this](const HttpRequest &) {
@@ -546,7 +805,10 @@ void AfHttpServer::registerRoutes() {
         uint64_t since_id = 0;
         size_t max_lines = 100;
         try {
-            if (!req.getQuery("since_id", "").empty()) since_id = std::stoull(req.getQuery("since_id", "0"));
+            const std::string since_str = !req.getQuery("since", "").empty()
+                ? req.getQuery("since", "")
+                : req.getQuery("since_id", "");
+            if (!since_str.empty()) since_id = std::stoull(since_str);
             if (!req.getQuery("limit", "").empty()) max_lines = std::clamp<size_t>(std::stoul(req.getQuery("limit", "100")), 1, 512);
         } catch (...) {}
         Log::WebLogSnapshot snap = Log::webLogEntries(since_id, max_lines);
@@ -555,6 +817,344 @@ void AfHttpServer::registerRoutes() {
             lines.push_back({{"id", e.id}, {"level", e.level}, {"logger", e.logger}, {"line", e.line}});
         }
         return HttpResponse::json({{"ok", true}, {"latest_id", snap.latest_id}, {"lines", lines}});
+    });
+
+    auto get_net_config_handler = [](const HttpRequest &) {
+        std::string ip, netmask;
+        readInterfaceIpv4AndMask("eth0", ip, netmask);
+        const std::string gateway = readDefaultGateway("eth0");
+        const std::vector<std::string> dns = readResolvConfDns();
+        const std::string mode = detectNetworkMode();
+
+        int link_speed_mbps = 0;
+        const std::string speed_str = readFileFirstLine("/sys/class/net/eth0/speed");
+        if (!speed_str.empty()) {
+            try {
+                const int sp = std::stoi(speed_str);
+                if (sp > 0) link_speed_mbps = sp;
+            } catch (...) {}
+        }
+        std::string operstate = readFileFirstLine("/sys/class/net/eth0/operstate");
+        if (operstate.empty()) operstate = "unknown";
+
+        return HttpResponse::json({
+            {"ok", true},
+            {"interface", "eth0"},
+            {"mode", mode},
+            {"ip", ip},
+            {"netmask", netmask},
+            {"gateway", gateway},
+            {"dns", dns},
+            {"link_speed_mbps", link_speed_mbps},
+            {"operstate", operstate}
+        });
+    };
+    router_.addRoute("GET", "/api/network/config", get_net_config_handler);
+    router_.addRoute("GET", "/api/system/network", get_net_config_handler);
+
+    auto post_net_config_handler = [](const HttpRequest &req) {
+        const nlohmann::json body = req.parseJsonBody();
+        if (!body.contains("mode") || !body["mode"].is_string()) {
+            return HttpResponse::error(400, "Missing or invalid mode (expected 'static' or 'dhcp')", "400 Bad Request");
+        }
+        const std::string mode = trimCopy(body["mode"].get<std::string>());
+        if (mode != "static" && mode != "dhcp") {
+            return HttpResponse::error(400, "Invalid mode (expected 'static' or 'dhcp')", "400 Bad Request");
+        }
+        const bool is_dhcp = (mode == "dhcp");
+
+        std::string ip;
+        std::string netmask;
+        std::string gateway;
+        std::vector<std::string> dns_servers;
+
+        if (!is_dhcp) {
+            if (!body.contains("ip") || !body["ip"].is_string()) {
+                return HttpResponse::error(400, "Missing static ip", "400 Bad Request");
+            }
+            ip = trimCopy(body["ip"].get<std::string>());
+            if (!isValidIpv4(ip)) {
+                return HttpResponse::error(400, "Invalid static IPv4 address", "400 Bad Request");
+            }
+
+            if (!body.contains("netmask") || !body["netmask"].is_string()) {
+                return HttpResponse::error(400, "Missing static netmask", "400 Bad Request");
+            }
+            netmask = trimCopy(body["netmask"].get<std::string>());
+            if (!isValidIpv4(netmask)) {
+                return HttpResponse::error(400, "Invalid static netmask", "400 Bad Request");
+            }
+
+            if (body.contains("gateway")) {
+                if (!body["gateway"].is_string()) {
+                    return HttpResponse::error(400, "Invalid gateway type", "400 Bad Request");
+                }
+                gateway = trimCopy(body["gateway"].get<std::string>());
+                if (!gateway.empty() && !isValidIpv4(gateway)) {
+                    return HttpResponse::error(400, "Invalid gateway IPv4 address", "400 Bad Request");
+                }
+            }
+
+            if (body.contains("dns")) {
+                if (body["dns"].is_array()) {
+                    for (const auto &item : body["dns"]) {
+                        if (!item.is_string()) {
+                            return HttpResponse::error(400, "Invalid DNS entry type", "400 Bad Request");
+                        }
+                        const std::string d = trimCopy(item.get<std::string>());
+                        if (!d.empty()) {
+                            if (!isValidIpv4(d)) {
+                                return HttpResponse::error(400, "Invalid DNS IPv4 address: " + d, "400 Bad Request");
+                            }
+                            dns_servers.push_back(d);
+                        }
+                    }
+                } else if (body["dns"].is_string()) {
+                    std::stringstream ss(body["dns"].get<std::string>());
+                    std::string item;
+                    while (std::getline(ss, item, ',')) {
+                        const std::string d = trimCopy(item);
+                        if (!d.empty()) {
+                            if (!isValidIpv4(d)) {
+                                return HttpResponse::error(400, "Invalid DNS IPv4 address: " + d, "400 Bad Request");
+                            }
+                            dns_servers.push_back(d);
+                        }
+                    }
+                } else if (!body["dns"].is_null()) {
+                    return HttpResponse::error(400, "Invalid dns field", "400 Bad Request");
+                }
+            }
+
+            for (const char *k : {"dns1", "dns2"}) {
+                if (body.contains(k) && body[k].is_string()) {
+                    const std::string d = trimCopy(body[k].get<std::string>());
+                    if (!d.empty()) {
+                        if (!isValidIpv4(d)) {
+                            return HttpResponse::error(400, std::string("Invalid ") + k + " IPv4 address: " + d, "400 Bad Request");
+                        }
+                        dns_servers.push_back(d);
+                    }
+                }
+            }
+        }
+
+        std::string err;
+        if (!applyNetworkConfig(is_dhcp, ip, netmask, gateway, dns_servers, err)) {
+            Log::get("HTTP")->warn("Network config apply failed: {}", err);
+            return HttpResponse::error(500, "Failed to apply network configuration: " + err, "500 Internal Server Error");
+        }
+
+        Log::get("HTTP")->info("Network config applied: mode={}, ip={}, netmask={}, gateway={}, dns_count={}",
+                               mode, ip, netmask, gateway, dns_servers.size());
+
+        return HttpResponse::json({
+            {"ok", true},
+            {"interface", "eth0"},
+            {"mode", mode},
+            {"ip", ip},
+            {"netmask", netmask},
+            {"gateway", gateway},
+            {"dns", dns_servers},
+            {"msg", is_dhcp ? "DHCP configured, reloading network..." : "Static IP configured, reloading network..."}
+        });
+    };
+    router_.addRoute("POST", "/api/network/config", post_net_config_handler);
+    router_.addRoute("POST", "/api/system/network", post_net_config_handler);
+
+    router_.addRoute("GET", "/api/rtsp/config", [this](const HttpRequest &req) {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        const int rw = (srv_cfg_.rtsp_width > 0) ? srv_cfg_.rtsp_width : srv_cfg_.camera_width;
+        const int rh = (srv_cfg_.rtsp_height > 0) ? srv_cfg_.rtsp_height : srv_cfg_.camera_height;
+        return HttpResponse::json({
+            {"ok", true},
+            {"rtsp_url", buildRtspUrl(req)},
+            {"rtsp_port", srv_cfg_.rtsp_port},
+            {"rtsp_path", srv_cfg_.rtsp_path},
+            {"rtsp_width", rw},
+            {"rtsp_height", rh},
+            {"rtsp_codec", srv_cfg_.rtsp_codec},
+            {"rtsp_rc_mode", srv_cfg_.rtsp_rc_mode},
+            {"rtsp_bitrate_kbps", srv_cfg_.rtsp_bitrate_kbps},
+            {"rtsp_fps", srv_cfg_.rtsp_fps},
+            {"rtsp_gop", srv_cfg_.rtsp_gop},
+            {"rtsp_slice_split", srv_cfg_.rtsp_slice_split},
+            {"rtsp_slice_size_kb", srv_cfg_.rtsp_slice_size_kb},
+            {"client_count", pipeline_ ? pipeline_->getRtspClientCount() : 0},
+            {"running", pipeline_ ? pipeline_->isRtspRunning() : false}
+        });
+    });
+
+    router_.addRoute("POST", "/api/rtsp/config", [this](const HttpRequest &req) {
+        const nlohmann::json body = req.parseJsonBody();
+        M10ServerConfig cur;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            cur = srv_cfg_;
+        }
+
+        media::MppRtspConfig next_cfg;
+        next_cfg.width = (cur.rtsp_width > 0) ? cur.rtsp_width : cur.camera_width;
+        next_cfg.height = (cur.rtsp_height > 0) ? cur.rtsp_height : cur.camera_height;
+        next_cfg.port = cur.rtsp_port;
+        next_cfg.mount_path = cur.rtsp_path;
+        next_cfg.codec = cur.rtsp_codec;
+        next_cfg.rc_mode = cur.rtsp_rc_mode;
+        next_cfg.bitrate_kbps = cur.rtsp_bitrate_kbps;
+        next_cfg.fps = cur.rtsp_fps;
+        next_cfg.gop = cur.rtsp_gop;
+        next_cfg.slice_split = cur.rtsp_slice_split;
+        next_cfg.slice_size_kb = cur.rtsp_slice_size_kb;
+
+        if (body.contains("rtsp_width")) {
+            if (!body["rtsp_width"].is_number_integer()) {
+                return HttpResponse::error(400, "Invalid rtsp_width", "400 Bad Request");
+            }
+            next_cfg.width = body["rtsp_width"].get<int>();
+        }
+        if (body.contains("rtsp_height")) {
+            if (!body["rtsp_height"].is_number_integer()) {
+                return HttpResponse::error(400, "Invalid rtsp_height", "400 Bad Request");
+            }
+            next_cfg.height = body["rtsp_height"].get<int>();
+        }
+        if (next_cfg.width < 640 || next_cfg.width > 4000 || (next_cfg.width % 16) != 0 ||
+            next_cfg.height < 480 || next_cfg.height > 3000 || (next_cfg.height % 8) != 0) {
+            return HttpResponse::error(400, "rtsp_width must be multiple of 16 and rtsp_height multiple of 8 within [640,4000]x[480,3000]", "400 Bad Request");
+        }
+
+        if (body.contains("rtsp_codec")) {
+            if (!body["rtsp_codec"].is_string()) {
+                return HttpResponse::error(400, "Invalid rtsp_codec", "400 Bad Request");
+            }
+            next_cfg.codec = trimCopy(body["rtsp_codec"].get<std::string>());
+            for (char &c : next_cfg.codec) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (next_cfg.codec != "h265" && next_cfg.codec != "h264") {
+            return HttpResponse::error(400, "rtsp_codec must be 'h265' or 'h264'", "400 Bad Request");
+        }
+
+        if (body.contains("rtsp_rc_mode")) {
+            if (!body["rtsp_rc_mode"].is_string()) {
+                return HttpResponse::error(400, "Invalid rtsp_rc_mode", "400 Bad Request");
+            }
+            next_cfg.rc_mode = trimCopy(body["rtsp_rc_mode"].get<std::string>());
+            for (char &c : next_cfg.rc_mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (next_cfg.rc_mode != "cbr" && next_cfg.rc_mode != "vbr") {
+            return HttpResponse::error(400, "rtsp_rc_mode must be 'cbr' or 'vbr'", "400 Bad Request");
+        }
+
+        if (body.contains("rtsp_bitrate_kbps")) {
+            if (!body["rtsp_bitrate_kbps"].is_number_integer()) {
+                return HttpResponse::error(400, "Invalid rtsp_bitrate_kbps", "400 Bad Request");
+            }
+            next_cfg.bitrate_kbps = body["rtsp_bitrate_kbps"].get<int>();
+        }
+        if (next_cfg.bitrate_kbps < 2000 || next_cfg.bitrate_kbps > 100000) {
+            return HttpResponse::error(400, "rtsp_bitrate_kbps must be in [2000, 100000]", "400 Bad Request");
+        }
+
+        if (body.contains("rtsp_fps")) {
+            if (!body["rtsp_fps"].is_number_integer()) {
+                return HttpResponse::error(400, "Invalid rtsp_fps", "400 Bad Request");
+            }
+            next_cfg.fps = body["rtsp_fps"].get<int>();
+        }
+        if (next_cfg.fps < 5 || next_cfg.fps > 30) {
+            return HttpResponse::error(400, "rtsp_fps must be in [5, 30]", "400 Bad Request");
+        }
+
+        if (body.contains("rtsp_gop")) {
+            if (!body["rtsp_gop"].is_number_integer()) {
+                return HttpResponse::error(400, "Invalid rtsp_gop", "400 Bad Request");
+            }
+            next_cfg.gop = body["rtsp_gop"].get<int>();
+        }
+        if (next_cfg.gop < 1 || next_cfg.gop > 300) {
+            return HttpResponse::error(400, "rtsp_gop must be in [1, 300]", "400 Bad Request");
+        }
+
+        if (body.contains("rtsp_slice_split")) {
+            if (!body["rtsp_slice_split"].is_boolean()) {
+                return HttpResponse::error(400, "Invalid rtsp_slice_split", "400 Bad Request");
+            }
+            next_cfg.slice_split = body["rtsp_slice_split"].get<bool>();
+        }
+
+        if (body.contains("rtsp_slice_size_kb")) {
+            if (!body["rtsp_slice_size_kb"].is_number_integer()) {
+                return HttpResponse::error(400, "Invalid rtsp_slice_size_kb", "400 Bad Request");
+            }
+            next_cfg.slice_size_kb = body["rtsp_slice_size_kb"].get<int>();
+        }
+        if (next_cfg.slice_size_kb < 64 || next_cfg.slice_size_kb > 2048) {
+            return HttpResponse::error(400, "rtsp_slice_size_kb must be in [64, 2048]", "400 Bad Request");
+        }
+
+        if (body.contains("rtsp_port")) {
+            if (!body["rtsp_port"].is_number_integer()) {
+                return HttpResponse::error(400, "Invalid rtsp_port", "400 Bad Request");
+            }
+            next_cfg.port = body["rtsp_port"].get<int>();
+        }
+        if (next_cfg.port < 1 || next_cfg.port > 65535) {
+            return HttpResponse::error(400, "rtsp_port must be in [1, 65535]", "400 Bad Request");
+        }
+
+        if (body.contains("rtsp_path")) {
+            if (!body["rtsp_path"].is_string()) {
+                return HttpResponse::error(400, "Invalid rtsp_path", "400 Bad Request");
+            }
+            next_cfg.mount_path = trimCopy(body["rtsp_path"].get<std::string>());
+        }
+        if (next_cfg.mount_path.empty() || next_cfg.mount_path.front() != '/') {
+            return HttpResponse::error(400, "rtsp_path must start with '/'", "400 Bad Request");
+        }
+
+        if (pipeline_) {
+            std::string err_msg;
+            if (!pipeline_->reconfigureRtsp(next_cfg, err_msg)) {
+                return HttpResponse::error(500, err_msg.empty() ? "Failed to reconfigure RTSP" : err_msg,
+                                           "500 Internal Server Error");
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            srv_cfg_.rtsp_width = next_cfg.width;
+            srv_cfg_.rtsp_height = next_cfg.height;
+            srv_cfg_.rtsp_port = next_cfg.port;
+            srv_cfg_.rtsp_path = next_cfg.mount_path;
+            srv_cfg_.rtsp_codec = next_cfg.codec;
+            srv_cfg_.rtsp_rc_mode = next_cfg.rc_mode;
+            srv_cfg_.rtsp_bitrate_kbps = next_cfg.bitrate_kbps;
+            srv_cfg_.rtsp_fps = next_cfg.fps;
+            srv_cfg_.rtsp_gop = next_cfg.gop;
+            srv_cfg_.rtsp_slice_split = next_cfg.slice_split;
+            srv_cfg_.rtsp_slice_size_kb = next_cfg.slice_size_kb;
+            if (!pipeline_ && !srv_cfg_.config_file_path.empty()) {
+                M10ConfigLoader::saveToFile(srv_cfg_.config_file_path, af_cfg_, srv_cfg_);
+            }
+        }
+
+        return HttpResponse::json({
+            {"ok", true},
+            {"rtsp_url", buildRtspUrl(req)},
+            {"rtsp_port", next_cfg.port},
+            {"rtsp_path", next_cfg.mount_path},
+            {"rtsp_width", next_cfg.width},
+            {"rtsp_height", next_cfg.height},
+            {"rtsp_codec", next_cfg.codec},
+            {"rtsp_rc_mode", next_cfg.rc_mode},
+            {"rtsp_bitrate_kbps", next_cfg.bitrate_kbps},
+            {"rtsp_fps", next_cfg.fps},
+            {"rtsp_gop", next_cfg.gop},
+            {"rtsp_slice_split", next_cfg.slice_split},
+            {"rtsp_slice_size_kb", next_cfg.slice_size_kb},
+            {"client_count", pipeline_ ? pipeline_->getRtspClientCount() : 0},
+            {"running", pipeline_ ? pipeline_->isRtspRunning() : false}
+        });
     });
 
     router_.addRoute("GET", "/api/net/info", [this](const HttpRequest &req) {
@@ -590,7 +1190,7 @@ HttpResponse AfHttpServer::dispatchRequestForTest(const HttpRequest &req) {
 bool AfHttpServer::start() {
     if (running_.load()) return true;
 
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (listen_fd_ < 0) return false;
 
     int opt = 1;
@@ -644,7 +1244,7 @@ void AfHttpServer::acceptLoop() {
         pfd.events = POLLIN;
         if (::poll(&pfd, 1, 200) <= 0) continue;
 
-        int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+        int client_fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
         if (client_fd < 0) continue;
         active_clients_.fetch_add(1);
         std::thread([this, client_fd]() {

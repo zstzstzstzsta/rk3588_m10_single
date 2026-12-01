@@ -6,6 +6,7 @@
 #include "m10_af_core_adapters.hpp"
 #include "m10_af_stats_provider.hpp"
 #include "m10_config_loader.hpp"
+#include "mpp_rtsp_packetizer.hpp"
 
 #include <rkdv_m10_lens/m10_lens_motor.hpp>
 #include <rkdv_m10_lens/m10_zoom_tracking.hpp>
@@ -93,6 +94,15 @@ public:
     HillClimbingConfig getAfConfig() const;
     M10ServerConfig getServerConfig() const;
 
+    // RTSP hot-reload & status
+    bool reconfigureRtsp(const media::MppRtspConfig &new_cfg, std::string &err_msg);
+    int getRtspClientCount() const;
+    bool isRtspRunning() const;
+
+    // ROI <-> AE sync
+    void setRoiAeSync(bool enabled);
+    bool isRoiAeSyncEnabled() const;
+
     void setParfocalTrackEnabled(bool enabled) { parfocal_track_enabled_.store(enabled); }
     bool isParfocalTrackEnabled() const { return parfocal_track_enabled_.load(); }
 
@@ -125,6 +135,7 @@ private:
     struct JpegHwState;
     std::unique_ptr<JpegHwState> jpeg_hw_;
 #endif
+    mutable std::mutex rtsp_enc_mutex_;
     std::unique_ptr<HillClimbingAf> af_engine_;
     M10FocusActuatorAdapter actuator_adapter_;
     M10FocusStatsProviderAdapter stats_adapter_;

@@ -1,5 +1,5 @@
 (function () {
-    const { state, elements, addLog, streamViewer } = window.M10AF;
+    const { state, elements, addLog, appendSystemLogEntry, streamViewer } = window.M10AF;
 
     async function postJson(url, payload) {
         const resp = await fetch(url, {
@@ -8,6 +8,13 @@
             body: JSON.stringify(payload || {})
         });
         return { ok: resp.ok, status: resp.status, data: await resp.json().catch(() => ({})) };
+    }
+
+    function setModalMsg(el, msg, isErr) {
+        if (!el) return;
+        el.textContent = msg || '';
+        el.classList.remove('err', 'ok');
+        if (msg) el.classList.add(isErr ? 'err' : 'ok');
     }
 
     async function setOpticalZoom(mag) {
@@ -21,6 +28,27 @@
     }
 
     let initialRoiSynced = false;
+    let initialFocusSynced = false;
+
+    async function syncAfConfig() {
+        try {
+            const resp = await fetch('/api/af/config');
+            if (!resp.ok) return;
+            const cfg = await resp.json();
+            if (cfg.min_focus_step != null && cfg.max_focus_step != null) {
+                if (elements.absFocusLabel) {
+                    elements.absFocusLabel.textContent = `绝对步数 (${cfg.min_focus_step}~${cfg.max_focus_step}):`;
+                }
+                if (elements.absFocusInput) {
+                    elements.absFocusInput.min = String(cfg.min_focus_step);
+                    elements.absFocusInput.max = String(cfg.max_focus_step);
+                }
+            }
+            if (elements.chkRoiAeSync && cfg.roi_ae_sync != null) {
+                elements.chkRoiAeSync.checked = Boolean(cfg.roi_ae_sync);
+            }
+        } catch (_) {}
+    }
 
     async function pollStats() {
         try {
@@ -42,6 +70,12 @@
             state.minZoom = d.min_zoom || 1.00;
             state.maxZoom = d.max_zoom || 3.24;
             state.currentStep = (d.focus_step != null) ? d.focus_step : state.currentStep;
+            if (!initialFocusSynced && d.focus_step != null) {
+                if (elements.absFocusInput && document.activeElement !== elements.absFocusInput) {
+                    elements.absFocusInput.value = String(d.focus_step);
+                }
+                initialFocusSynced = true;
+            }
             state.liveFv = (d.fv != null) ? d.fv : 0.0;
             state.afState = d.af_state || 'idle';
             state.cafState = d.caf_state || 'OFF';
@@ -147,6 +181,271 @@
         });
     }
 
+    async function moveFocusAbsolute() {
+        if (!elements.absFocusInput) return;
+        const step = Number(elements.absFocusInput.value);
+        if (!Number.isFinite(step)) {
+            addLog('MOVETO_ERR', state.currentStep, state.liveFv, '请输入有效步数');
+            return;
+        }
+        const res = await postJson('/api/af/moveto', { step: Math.round(step) });
+        if (res.ok) {
+            addLog('MOVETO', res.data.focus_step, state.liveFv, `target=${Math.round(step)}`);
+        } else {
+            addLog('MOVETO_ERR', state.currentStep, state.liveFv, res.data.msg || `HTTP ${res.status}`);
+        }
+    }
+    if (elements.btnMoveFocusAbs) {
+        elements.btnMoveFocusAbs.addEventListener('click', moveFocusAbsolute);
+    }
+    if (elements.absFocusInput) {
+        elements.absFocusInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                moveFocusAbsolute();
+            }
+        });
+    }
+
+    if (elements.chkRoiAeSync) {
+        elements.chkRoiAeSync.addEventListener('change', async (e) => {
+            const enabled = Boolean(e.target.checked);
+            const res = await postJson('/api/af/config', { roi_ae_sync: enabled });
+            if (!res.ok) {
+                addLog('ROI_AE_ERR', state.currentStep, state.liveFv, res.data.msg || `HTTP ${res.status}`);
+            }
+        });
+    }
+
+    if (elements.btnClearLog) {
+        elements.btnClearLog.addEventListener('click', () => {
+            if (elements.logBox) elements.logBox.innerHTML = '';
+        });
+    }
+
+    // --- System Log Polling ---
+    let lastLogId = 0;
+    async function pollSystemLogs() {
+        try {
+            const resp = await fetch(`/api/system/log?since=${lastLogId}&limit=100`);
+            if (!resp.ok) return;
+            const d = await resp.json();
+            if (Array.isArray(d.lines)) {
+                for (const entry of d.lines) {
+                    appendSystemLogEntry(entry);
+                    if (entry.id != null && entry.id > lastLogId) {
+                        lastLogId = entry.id;
+                    }
+                }
+            }
+            if (d.latest_id != null && d.latest_id > lastLogId) {
+                lastLogId = d.latest_id;
+            }
+        } catch (_) {}
+    }
+
+    // --- Network Config Modal ---
+    function updateNetInputsDisabled() {
+        const checked = document.querySelector('input[name="netMode"]:checked');
+        const isDhcp = checked && checked.value === 'dhcp';
+        for (const el of [elements.netIpInput, elements.netMaskInput, elements.netGwInput, elements.netDns1Input, elements.netDns2Input]) {
+            if (el) el.disabled = isDhcp;
+        }
+    }
+
+    document.querySelectorAll('input[name="netMode"]').forEach((r) => {
+        r.addEventListener('change', updateNetInputsDisabled);
+    });
+
+    async function openNetModal() {
+        if (!elements.netConfigModal) return;
+        setModalMsg(elements.netModalMsg, '正在读取网卡配置...', false);
+        elements.netConfigModal.classList.remove('hidden');
+        try {
+            const resp = await fetch('/api/network/config');
+            const d = await resp.json();
+            if (!resp.ok) {
+                setModalMsg(elements.netModalMsg, d.msg || '读取失败', true);
+                return;
+            }
+            const speedTxt = d.link_speed_mbps ? `${d.link_speed_mbps} Mbps` : '--';
+            if (elements.netLinkInfo) {
+                elements.netLinkInfo.textContent = `${d.interface || 'eth0'} · ${d.operstate || 'unknown'} · ${speedTxt}`;
+            }
+            const modeVal = (d.mode === 'dhcp') ? 'dhcp' : 'static';
+            const radio = document.querySelector(`input[name="netMode"][value="${modeVal}"]`);
+            if (radio) radio.checked = true;
+            if (elements.netIpInput) elements.netIpInput.value = d.ip || '';
+            if (elements.netMaskInput) elements.netMaskInput.value = d.netmask || '255.255.255.0';
+            if (elements.netGwInput) elements.netGwInput.value = d.gateway || '';
+            const dnsList = Array.isArray(d.dns) ? d.dns : [];
+            if (elements.netDns1Input) elements.netDns1Input.value = dnsList[0] || '';
+            if (elements.netDns2Input) elements.netDns2Input.value = dnsList[1] || '';
+            updateNetInputsDisabled();
+            setModalMsg(elements.netModalMsg, '', false);
+        } catch (err) {
+            setModalMsg(elements.netModalMsg, `读取失败: ${err.message}`, true);
+        }
+    }
+
+    function closeNetModal() {
+        if (elements.netConfigModal) elements.netConfigModal.classList.add('hidden');
+    }
+
+    if (elements.btnOpenNetModal) elements.btnOpenNetModal.addEventListener('click', openNetModal);
+    if (elements.btnCloseNetModal) elements.btnCloseNetModal.addEventListener('click', closeNetModal);
+    if (elements.btnCancelNetModal) elements.btnCancelNetModal.addEventListener('click', closeNetModal);
+
+    if (elements.btnApplyNetConfig) {
+        elements.btnApplyNetConfig.addEventListener('click', async () => {
+            const checked = document.querySelector('input[name="netMode"]:checked');
+            const mode = checked ? checked.value : 'static';
+            const ip = elements.netIpInput ? elements.netIpInput.value.trim() : '';
+            const netmask = elements.netMaskInput ? elements.netMaskInput.value.trim() : '';
+            const gateway = elements.netGwInput ? elements.netGwInput.value.trim() : '';
+            const dns1 = elements.netDns1Input ? elements.netDns1Input.value.trim() : '';
+            const dns2 = elements.netDns2Input ? elements.netDns2Input.value.trim() : '';
+            const dns = [dns1, dns2].filter(Boolean);
+
+            const confirmText = mode === 'dhcp'
+                ? '确认切换为 DHCP 自动获取 IP？当前连接可能会暂时中断。'
+                : `确认将 eth0 静态 IP 应用为 ${ip} / ${netmask} (网关: ${gateway || '无'})？`;
+            if (!window.confirm(confirmText)) return;
+
+            setModalMsg(elements.netModalMsg, '正在应用网络设置...', false);
+            const payload = mode === 'dhcp'
+                ? { mode: 'dhcp' }
+                : { mode: 'static', ip, netmask, gateway, dns };
+            const res = await postJson('/api/network/config', payload);
+            if (!res.ok) {
+                setModalMsg(elements.netModalMsg, res.data.msg || `HTTP ${res.status}`, true);
+                return;
+            }
+            closeNetModal();
+            if (mode === 'static' && ip) {
+                if (elements.netRedirectOverlay) {
+                    const port = window.location.port ? `:${window.location.port}` : '';
+                    const targetUrl = `http://${ip}${port}/`;
+                    if (elements.netRedirectMsg) {
+                        elements.netRedirectMsg.textContent = `即将自动跳转至 ${targetUrl}`;
+                    }
+                    elements.netRedirectOverlay.classList.remove('hidden');
+                    let sec = 5;
+                    if (elements.netRedirectCountdown) elements.netRedirectCountdown.textContent = `${sec}s`;
+                    const timer = setInterval(() => {
+                        sec -= 1;
+                        if (elements.netRedirectCountdown) elements.netRedirectCountdown.textContent = `${Math.max(0, sec)}s`;
+                        if (sec <= 0) {
+                            clearInterval(timer);
+                            window.location.href = targetUrl;
+                        }
+                    }, 1000);
+                }
+            }
+        });
+    }
+
+    // --- RTSP Config Modal ---
+    async function openRtspModal() {
+        if (!elements.rtspConfigModal) return;
+        setModalMsg(elements.rtspModalMsg, '正在读取 RTSP 配置...', false);
+        elements.rtspConfigModal.classList.remove('hidden');
+        try {
+            const resp = await fetch('/api/rtsp/config');
+            const d = await resp.json();
+            if (!resp.ok) {
+                setModalMsg(elements.rtspModalMsg, d.msg || '读取失败', true);
+                return;
+            }
+            if (elements.rtspModalUrl) elements.rtspModalUrl.textContent = d.rtsp_url || '--';
+            if (elements.rtspModalStatus) {
+                elements.rtspModalStatus.textContent = `状态: ${d.running ? '运行中' : '未运行'} | 客户端数: ${d.client_count || 0}`;
+            }
+            const resKey = `${d.rtsp_width || 4000}x${d.rtsp_height || 3000}`;
+            if (elements.rtspResolutionSelect) elements.rtspResolutionSelect.value = resKey;
+            if (elements.rtspCodecSelect) elements.rtspCodecSelect.value = d.rtsp_codec || 'h265';
+            if (elements.rtspRcSelect) elements.rtspRcSelect.value = d.rtsp_rc_mode || 'cbr';
+            if (elements.rtspBitrateInput) elements.rtspBitrateInput.value = String(d.rtsp_bitrate_kbps || 40000);
+            if (elements.rtspFpsSelect) elements.rtspFpsSelect.value = String(d.rtsp_fps || 30);
+            if (elements.rtspGopInput) elements.rtspGopInput.value = String(d.rtsp_gop || 30);
+            if (elements.rtspSliceSplitChk) elements.rtspSliceSplitChk.checked = Boolean(d.rtsp_slice_split);
+            if (elements.rtspSliceSizeInput) elements.rtspSliceSizeInput.value = String(d.rtsp_slice_size_kb || 500);
+            if (elements.rtspPortInput) elements.rtspPortInput.value = String(d.rtsp_port || 554);
+            if (elements.rtspPathInput) elements.rtspPathInput.value = d.rtsp_path || '/live/0';
+            setModalMsg(elements.rtspModalMsg, '', false);
+        } catch (err) {
+            setModalMsg(elements.rtspModalMsg, `读取失败: ${err.message}`, true);
+        }
+    }
+
+    function closeRtspModal() {
+        if (elements.rtspConfigModal) elements.rtspConfigModal.classList.add('hidden');
+    }
+
+    if (elements.btnOpenRtspModal) elements.btnOpenRtspModal.addEventListener('click', openRtspModal);
+    if (elements.btnCloseRtspModal) elements.btnCloseRtspModal.addEventListener('click', closeRtspModal);
+    if (elements.btnCancelRtspModal) elements.btnCancelRtspModal.addEventListener('click', closeRtspModal);
+
+    if (elements.btnCopyRtspUrl) {
+        elements.btnCopyRtspUrl.addEventListener('click', async () => {
+            const url = elements.rtspModalUrl ? elements.rtspModalUrl.textContent : '';
+            if (!url || url === '--') return;
+            try {
+                await navigator.clipboard.writeText(url);
+                setModalMsg(elements.rtspModalMsg, 'RTSP 地址已复制到剪贴板', false);
+            } catch (_) {
+                setModalMsg(elements.rtspModalMsg, '复制失败，请手动选中复制', true);
+            }
+        });
+    }
+
+    document.querySelectorAll('.btn-bitrate').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            if (elements.rtspBitrateInput) {
+                elements.rtspBitrateInput.value = btn.dataset.kbps || '40000';
+            }
+        });
+    });
+
+    if (elements.btnApplyRtspConfig) {
+        elements.btnApplyRtspConfig.addEventListener('click', async () => {
+            const resParts = (elements.rtspResolutionSelect ? elements.rtspResolutionSelect.value : '4000x3000').split('x');
+            const payload = {
+                rtsp_width: Number(resParts[0]) || 4000,
+                rtsp_height: Number(resParts[1]) || 3000,
+                rtsp_codec: elements.rtspCodecSelect ? elements.rtspCodecSelect.value : 'h265',
+                rtsp_rc_mode: elements.rtspRcSelect ? elements.rtspRcSelect.value : 'cbr',
+                rtsp_bitrate_kbps: Number(elements.rtspBitrateInput ? elements.rtspBitrateInput.value : 40000),
+                rtsp_fps: Number(elements.rtspFpsSelect ? elements.rtspFpsSelect.value : 30),
+                rtsp_gop: Number(elements.rtspGopInput ? elements.rtspGopInput.value : 30),
+                rtsp_slice_split: Boolean(elements.rtspSliceSplitChk ? elements.rtspSliceSplitChk.checked : true),
+                rtsp_slice_size_kb: Number(elements.rtspSliceSizeInput ? elements.rtspSliceSizeInput.value : 500),
+                rtsp_port: Number(elements.rtspPortInput ? elements.rtspPortInput.value : 554),
+                rtsp_path: elements.rtspPathInput ? elements.rtspPathInput.value.trim() : '/live/0'
+            };
+            setModalMsg(elements.rtspModalMsg, '正在重建推流编码器，请稍候...', false);
+            elements.btnApplyRtspConfig.disabled = true;
+            try {
+                const res = await postJson('/api/rtsp/config', payload);
+                if (!res.ok) {
+                    setModalMsg(elements.rtspModalMsg, res.data.msg || `HTTP ${res.status}`, true);
+                    return;
+                }
+                if (elements.rtspModalUrl && res.data.rtsp_url) {
+                    elements.rtspModalUrl.textContent = res.data.rtsp_url;
+                }
+                if (elements.rtspModalStatus) {
+                    elements.rtspModalStatus.textContent = `状态: ${res.data.running ? '运行中' : '未运行'} | 客户端数: ${res.data.client_count || 0}`;
+                }
+                setModalMsg(elements.rtspModalMsg, 'RTSP 推流已热重载并保存配置', false);
+            } catch (err) {
+                setModalMsg(elements.rtspModalMsg, `请求失败: ${err.message}`, true);
+            } finally {
+                elements.btnApplyRtspConfig.disabled = false;
+            }
+        });
+    }
+
     if (elements.liveStream) {
         let mjpegRetryTimer = null;
         elements.liveStream.addEventListener('error', () => {
@@ -159,6 +458,9 @@
         });
     }
 
+    syncAfConfig();
     setInterval(pollStats, 300);
+    setInterval(pollSystemLogs, 1000);
     pollStats();
+    pollSystemLogs();
 })();

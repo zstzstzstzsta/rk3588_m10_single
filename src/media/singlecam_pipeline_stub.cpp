@@ -101,7 +101,9 @@ bool SingleCamPipelineManager::setRoi(int cx, int cy, int size) {
     const uint16_t win_w = static_cast<uint16_t>(clamped_size);
     const uint16_t win_h = static_cast<uint16_t>(clamped_size);
     RkaiqAfAdapter::updateRoiWindow(nullptr, win_x, win_y, win_w, win_h);
-    RkaiqAfAdapter::updateAeWindow(nullptr, win_x, win_y, win_w, win_h);
+    if (cfg.roi_ae_sync) {
+        RkaiqAfAdapter::updateAeWindow(nullptr, win_x, win_y, win_w, win_h);
+    }
     return true;
 }
 
@@ -156,6 +158,50 @@ HillClimbingConfig SingleCamPipelineManager::getAfConfig() const {
 M10ServerConfig SingleCamPipelineManager::getServerConfig() const {
     std::lock_guard<std::mutex> lock(cfg_mutex_);
     return srv_cfg_;
+}
+
+bool SingleCamPipelineManager::reconfigureRtsp(const media::MppRtspConfig &new_cfg, std::string &err_msg) {
+    (void)err_msg;
+    HillClimbingConfig af_snapshot;
+    M10ServerConfig srv_snapshot;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_.rtsp_width = new_cfg.width;
+        srv_cfg_.rtsp_height = new_cfg.height;
+        srv_cfg_.rtsp_port = new_cfg.port;
+        srv_cfg_.rtsp_path = new_cfg.mount_path;
+        srv_cfg_.rtsp_codec = new_cfg.codec;
+        srv_cfg_.rtsp_rc_mode = new_cfg.rc_mode;
+        srv_cfg_.rtsp_fps = new_cfg.fps;
+        srv_cfg_.rtsp_gop = new_cfg.gop;
+        srv_cfg_.rtsp_bitrate_kbps = new_cfg.bitrate_kbps;
+        srv_cfg_.rtsp_slice_split = new_cfg.slice_split;
+        srv_cfg_.rtsp_slice_size_kb = new_cfg.slice_size_kb;
+        srv_snapshot = srv_cfg_;
+        af_snapshot = af_cfg_;
+    }
+    if (!srv_snapshot.config_file_path.empty()) {
+        M10ConfigLoader::saveToFile(srv_snapshot.config_file_path, af_snapshot, srv_snapshot);
+    }
+    return true;
+}
+
+int SingleCamPipelineManager::getRtspClientCount() const {
+    return 0;
+}
+
+bool SingleCamPipelineManager::isRtspRunning() const {
+    return running_.load();
+}
+
+void SingleCamPipelineManager::setRoiAeSync(bool enabled) {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    srv_cfg_.roi_ae_sync = enabled;
+}
+
+bool SingleCamPipelineManager::isRoiAeSyncEnabled() const {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    return srv_cfg_.roi_ae_sync;
 }
 
 } // namespace af

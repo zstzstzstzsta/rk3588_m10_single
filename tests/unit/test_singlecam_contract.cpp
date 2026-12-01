@@ -1,7 +1,11 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "af_http_server.hpp"
 #include "m10_af_core_adapters.hpp"
 #include "m10_af_stats_provider.hpp"
 #include "m10_config_loader.hpp"
+#include "mpp_rtsp_packetizer.hpp"
 #include "rkaiq_af_adapter.hpp"
 #include "singlecam_pipeline_manager.hpp"
 
@@ -12,7 +16,10 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 extern "C" {
@@ -43,6 +50,9 @@ int main() {
     assert(srv_cfg.rtsp_fps == 30);
     assert(srv_cfg.rtsp_slice_split);
     assert(srv_cfg.rtsp_slice_size_kb == 500);
+    assert(srv_cfg.rtsp_width == 4000);
+    assert(srv_cfg.rtsp_height == 3000);
+    assert(srv_cfg.roi_ae_sync == true);
     assert(af_cfg.zoom_focus_map_enabled == true);
     assert(af_cfg.zoom_focus_formula_enabled == true);
     assert(af_cfg.zoom_focus_ranges.size() == 15);
@@ -61,6 +71,10 @@ int main() {
     assert(af_cfg2.zoom_focus_ranges.size() == 15);
     assert(af_cfg2.motor_settle_time_ms == 45);
     std::remove(tmp_ini.c_str());
+
+    // Redirect runtime config saves to a temp INI file during unit tests
+    const std::string runtime_tmp_ini = "/tmp/test_singlecam_runtime_af_config.ini";
+    srv_cfg.config_file_path = runtime_tmp_ini;
 
     // Capture 1:1 4000x3000 hardware ROI hook calls
     uint16_t last_x = 0, last_y = 0, last_w = 0, last_h = 0;
@@ -177,6 +191,165 @@ int main() {
         m10_free_mock(mock);
     }
 
+    // Verify GET/POST /api/network/config (isolated via RK_NET_INTERFACES_PATH)
+    {
+        const std::string net_tmp = "/tmp/test_rk_net_eth0_contract";
+        std::remove(net_tmp.c_str());
+        setenv("RK_NET_INTERFACES_PATH", net_tmp.c_str(), 1);
+
+        HttpRequest get_req;
+        get_req.method = "GET";
+        get_req.path = "/api/network/config";
+        HttpResponse get_resp = server.dispatchRequestForTest(get_req);
+        assert(get_resp.status_code == 200);
+        auto gj = nlohmann::json::parse(get_resp.body);
+        assert(gj["ok"] == true);
+        assert(gj["interface"] == "eth0");
+        assert(gj.contains("mode") && gj.contains("ip") && gj.contains("netmask") &&
+               gj.contains("gateway") && gj.contains("dns") &&
+               gj.contains("link_speed_mbps") && gj.contains("operstate"));
+
+        // Alias /api/system/network
+        get_req.path = "/api/system/network";
+        assert(server.dispatchRequestForTest(get_req).status_code == 200);
+
+        // Valid static config
+        HttpRequest post_req;
+        post_req.method = "POST";
+        post_req.path = "/api/network/config";
+        post_req.body = R"({"mode":"static","ip":"192.168.110.248","netmask":"255.255.255.0","gateway":"192.168.110.1","dns":["223.5.5.5","114.114.114.114"]})";
+        HttpResponse post_resp = server.dispatchRequestForTest(post_req);
+        assert(post_resp.status_code == 200);
+        {
+            std::ifstream ifs(net_tmp);
+            assert(ifs.is_open());
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            const std::string content = ss.str();
+            assert(content.find("iface eth0 inet static") != std::string::npos);
+            assert(content.find("address 192.168.110.248") != std::string::npos);
+            assert(content.find("netmask 255.255.255.0") != std::string::npos);
+            assert(content.find("gateway 192.168.110.1") != std::string::npos);
+            assert(content.find("post-up echo \"nameserver 223.5.5.5\" > /etc/resolv.conf") != std::string::npos);
+            assert(content.find("post-up echo \"nameserver 114.114.114.114\" >> /etc/resolv.conf") != std::string::npos);
+        }
+
+        // Valid DHCP config
+        post_req.body = R"({"mode":"dhcp"})";
+        post_resp = server.dispatchRequestForTest(post_req);
+        assert(post_resp.status_code == 200);
+        {
+            std::ifstream ifs(net_tmp);
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            assert(ss.str().find("iface eth0 inet dhcp") != std::string::npos);
+        }
+
+        // Invalid IP/netmask/gateway/dns -> 400
+        for (const char *bad_body : {
+                 R"({"mode":"static","ip":"999.1.1.1","netmask":"255.255.255.0"})",
+                 R"({"mode":"static","ip":"192.168.1.10","netmask":"bad_mask"})",
+                 R"({"mode":"static","ip":"192.168.1.10","netmask":"255.255.255.0","gateway":"bad_gw"})",
+                 R"({"mode":"static","ip":"192.168.1.10","netmask":"255.255.255.0","dns":["bad_dns"]})",
+                 R"({"mode":"auto"})"
+             }) {
+            post_req.body = bad_body;
+            assert(server.dispatchRequestForTest(post_req).status_code == 400);
+        }
+
+        unsetenv("RK_NET_INTERFACES_PATH");
+        std::remove(net_tmp.c_str());
+    }
+
+    // Verify GET/POST /api/rtsp/config & validation
+    {
+        HttpRequest get_req;
+        get_req.method = "GET";
+        get_req.path = "/api/rtsp/config";
+        HttpResponse get_resp = server.dispatchRequestForTest(get_req);
+        assert(get_resp.status_code == 200);
+        auto rj = nlohmann::json::parse(get_resp.body);
+        assert(rj["ok"] == true);
+        assert(rj["rtsp_width"] == 4000);
+        assert(rj["rtsp_height"] == 3000);
+        assert(rj["rtsp_codec"] == "h265");
+
+        HttpRequest post_req;
+        post_req.method = "POST";
+        post_req.path = "/api/rtsp/config";
+        post_req.body = R"({"rtsp_width":1920,"rtsp_height":1080,"rtsp_codec":"h264","rtsp_rc_mode":"vbr","rtsp_bitrate_kbps":12000,"rtsp_fps":25,"rtsp_gop":50,"rtsp_slice_split":false,"rtsp_slice_size_kb":256,"rtsp_port":554,"rtsp_path":"/live/0"})";
+        HttpResponse post_resp = server.dispatchRequestForTest(post_req);
+        assert(post_resp.status_code == 200);
+        auto pj = nlohmann::json::parse(post_resp.body);
+        assert(pj["ok"] == true);
+        assert(pj["rtsp_width"] == 1920);
+        assert(pj["rtsp_height"] == 1080);
+        assert(pj["rtsp_codec"] == "h264");
+        assert(pj["rtsp_rc_mode"] == "vbr");
+        assert(pj["rtsp_bitrate_kbps"] == 12000);
+
+        // Invalid parameters -> 400
+        for (const char *bad_rtsp : {
+                 R"({"rtsp_width":1922,"rtsp_height":1080})",
+                 R"({"rtsp_width":1920,"rtsp_height":1082})",
+                 R"({"rtsp_codec":"vp9"})",
+                 R"({"rtsp_rc_mode":"abr"})",
+                 R"({"rtsp_bitrate_kbps":500})",
+                 R"({"rtsp_fps":60})",
+                 R"({"rtsp_path":"live/0"})"
+             }) {
+            post_req.body = bad_rtsp;
+            assert(server.dispatchRequestForTest(post_req).status_code == 400);
+        }
+    }
+
+    // Verify MppRtspEncoder 4:3 and 16:9 crop geometry pure function
+    {
+        using rkdv::media::computeRtspSourceCropRect;
+        const auto r_native = computeRtspSourceCropRect(4000, 3000, 4000, 3000);
+        assert(r_native.x == 0 && r_native.y == 0 && r_native.w == 4000 && r_native.h == 3000);
+        (void)r_native;
+
+        const auto r_43 = computeRtspSourceCropRect(4000, 3000, 1920, 1440);
+        assert(r_43.x == 0 && r_43.y == 0 && r_43.w == 4000 && r_43.h == 3000);
+        (void)r_43;
+
+        const auto r_1080p = computeRtspSourceCropRect(4000, 3000, 1920, 1080);
+        assert(r_1080p.x == 0 && r_1080p.y == 374 && r_1080p.w == 4000 && r_1080p.h == 2250);
+        (void)r_1080p;
+
+        const auto r_4k169 = computeRtspSourceCropRect(4000, 3000, 3840, 2160);
+        assert(r_4k169.x == 0 && r_4k169.y == 374 && r_4k169.w == 4000 && r_4k169.h == 2250);
+        (void)r_4k169;
+    }
+
+    // Verify GET /api/system/log?since=0&limit=100 and roi_ae_sync toggle
+    {
+        HttpRequest log_req;
+        log_req.method = "GET";
+        log_req.path = "/api/system/log";
+        log_req.query_params["since"] = "0";
+        log_req.query_params["limit"] = "100";
+        HttpResponse log_resp = server.dispatchRequestForTest(log_req);
+        assert(log_resp.status_code == 200);
+        auto lj = nlohmann::json::parse(log_resp.body);
+        assert(lj["ok"] == true && lj.contains("latest_id") && lj["lines"].is_array());
+
+        HttpRequest cfg_post;
+        cfg_post.method = "POST";
+        cfg_post.path = "/api/af/config";
+        cfg_post.body = R"({"roi_ae_sync":false})";
+        assert(server.dispatchRequestForTest(cfg_post).status_code == 200);
+        assert(pipeline.isRoiAeSyncEnabled() == false);
+
+        HttpRequest cfg_get;
+        cfg_get.method = "GET";
+        cfg_get.path = "/api/af/config";
+        auto cj = nlohmann::json::parse(server.dispatchRequestForTest(cfg_get).body);
+        assert(cj["roi_ae_sync"] == false);
+    }
+
+    std::remove(runtime_tmp_ini.c_str());
     RkaiqAfAdapter::setRoiWindowHookForTesting(nullptr);
     pipeline.stop();
     std::cout << "ALL test_singlecam_contract CHECKS PASSED!\n";

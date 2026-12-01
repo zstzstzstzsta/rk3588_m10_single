@@ -24,20 +24,6 @@
 namespace rkdv {
 namespace media {
 
-struct MppRtspConfig {
-    int width{4000};
-    int height{3000};
-    int fps{30};
-    int gop{30};
-    int port{554};
-    std::string mount_path{"/live/0"};
-    std::string codec{"h265"};      // "h265" | "h264"
-    std::string rc_mode{"cbr"};     // "cbr" | "vbr"
-    int bitrate_kbps{24000};
-    bool slice_split{true};
-    int slice_size_kb{500};
-};
-
 class MppRtspEncoder {
 public:
     explicit MppRtspEncoder(const MppRtspConfig &cfg);

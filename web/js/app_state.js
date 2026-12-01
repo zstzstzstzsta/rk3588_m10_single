@@ -21,12 +21,21 @@
     const elements = {};
     const ids = [
         'badgeHome', 'badgeAf', 'badgeCaf', 'roiSyncStatus',
+        'btnOpenRtspModal', 'btnOpenNetModal',
         'roiCoordsDisplay', 'btnToggleGrid', 'btnSnapshot', 'btnSnapshotFull',
         'viewerTitle', 'liveStream', 'roiCanvas', 'valFrameSize', 'valZoom', 'valFocusStep',
         'valFv', 'valRtspUrl', 'zoomSlider', 'zoomSliderVal',
         'chkParfocalTrack', 'chkCaf', 'backlashInput', 'btnApplyBacklash',
-        'btnTriggerAf', 'btnAbortAf', 'btnHome', 'roiSizeInput',
-        'valRoiSizeSidebar', 'btnApplyRoiSize', 'btnCenterRoi', 'logBox'
+        'btnTriggerAf', 'btnAbortAf', 'btnHome', 'absFocusLabel', 'absFocusInput', 'btnMoveFocusAbs',
+        'roiSizeInput', 'valRoiSizeSidebar', 'btnApplyRoiSize', 'btnCenterRoi',
+        'chkRoiAeSync', 'btnClearLog', 'logBox',
+        'netConfigModal', 'btnCloseNetModal', 'btnCancelNetModal', 'btnApplyNetConfig',
+        'netLinkInfo', 'netIpInput', 'netMaskInput', 'netGwInput', 'netDns1Input', 'netDns2Input', 'netModalMsg',
+        'netRedirectOverlay', 'netRedirectMsg', 'netRedirectCountdown',
+        'rtspConfigModal', 'btnCloseRtspModal', 'btnCancelRtspModal', 'btnApplyRtspConfig',
+        'rtspModalUrl', 'btnCopyRtspUrl', 'rtspModalStatus', 'rtspResolutionSelect',
+        'rtspCodecSelect', 'rtspRcSelect', 'rtspBitrateInput', 'rtspFpsSelect',
+        'rtspGopInput', 'rtspSliceSplitChk', 'rtspSliceSizeInput', 'rtspPortInput', 'rtspPathInput', 'rtspModalMsg'
     ];
     for (const id of ids) {
         elements[id] = document.getElementById(id);
@@ -39,7 +48,22 @@
         const line = document.createElement('div');
         line.textContent = `[${ts}] [${type}] step=${step} fv=${Number(fv || 0).toFixed(1)} ${msg || ''}`;
         box.prepend(line);
-        while (box.children.length > 80) {
+        while (box.children.length > 200) {
+            box.removeChild(box.lastChild);
+        }
+    }
+
+    function appendSystemLogEntry(entry) {
+        const box = elements.logBox;
+        if (!box || !entry) return;
+        const line = document.createElement('div');
+        const lvl = entry.level || 'info';
+        if (lvl === 'warn' || lvl === 'warning' || lvl === 'error' || lvl === 'err') {
+            line.style.color = '#fca5a5';
+        }
+        line.textContent = entry.line || `[${lvl}] ${entry.logger || ''}`;
+        box.prepend(line);
+        while (box.children.length > 200) {
             box.removeChild(box.lastChild);
         }
     }
@@ -47,6 +71,7 @@
     window.M10AF = {
         state,
         elements,
-        addLog
+        addLog,
+        appendSystemLogEntry
     };
 })();

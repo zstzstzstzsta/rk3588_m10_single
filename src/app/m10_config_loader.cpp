@@ -144,6 +144,12 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     server_cfg.live_poll_ms = std::clamp(iniparser_getint(ini, "server:live_poll_ms", 200), 50, 5000);
     server_cfg.rtsp_port = iniparser_getint(ini, "server:rtsp_port", 554);
     server_cfg.rtsp_path = iniparser_getstring(ini, "server:rtsp_path", "/live/0");
+    {
+        const int rw = iniparser_getint(ini, "server:rtsp_width", server_cfg.camera_width);
+        const int rh = iniparser_getint(ini, "server:rtsp_height", server_cfg.camera_height);
+        server_cfg.rtsp_width = (rw == 0) ? server_cfg.camera_width : std::clamp(rw, 640, server_cfg.camera_width);
+        server_cfg.rtsp_height = (rh == 0) ? server_cfg.camera_height : std::clamp(rh, 480, server_cfg.camera_height);
+    }
 
     std::string codec = toLowerCopy(iniparser_getstring(ini, "server:rtsp_codec", "h265"));
     if (codec != "h265" && codec != "h264") {
@@ -170,6 +176,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     server_cfg.roi_cx = iniparser_getint(ini, "af:roi_cx", server_cfg.camera_width / 2);
     server_cfg.roi_cy = iniparser_getint(ini, "af:roi_cy", server_cfg.camera_height / 2);
     server_cfg.roi_size = std::clamp(iniparser_getint(ini, "af:roi_size", 512), 32, std::min(server_cfg.camera_width, server_cfg.camera_height));
+    server_cfg.roi_ae_sync = (iniparser_getboolean(ini, "af:roi_ae_sync", 1) != 0);
 
     af_cfg.skip_frames = std::clamp(iniparser_getint(ini, "af:skip_frames", 2), 0, 10);
     {
@@ -338,6 +345,8 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
         << "live_poll_ms = " << server_cfg.live_poll_ms << "\n"
         << "rtsp_port = " << server_cfg.rtsp_port << "\n"
         << "rtsp_path = " << server_cfg.rtsp_path << "\n"
+        << "rtsp_width = " << server_cfg.rtsp_width << "\n"
+        << "rtsp_height = " << server_cfg.rtsp_height << "\n"
         << "rtsp_codec = " << server_cfg.rtsp_codec << "\n"
         << "rtsp_rc_mode = " << server_cfg.rtsp_rc_mode << "\n"
         << "rtsp_fps = " << server_cfg.rtsp_fps << "\n"
@@ -351,6 +360,7 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
         << "roi_cx = " << server_cfg.roi_cx << "\n"
         << "roi_cy = " << server_cfg.roi_cy << "\n"
         << "roi_size = " << server_cfg.roi_size << "\n"
+        << "roi_ae_sync = " << (server_cfg.roi_ae_sync ? "true" : "false") << "\n"
         << "skip_frames = " << af_cfg.skip_frames << "\n"
         << "motor_settle_time_ms = " << af_cfg.motor_settle_time_ms << "\n"
         << "deep_blur_fv = " << af_cfg.deep_blur_fv << "\n"

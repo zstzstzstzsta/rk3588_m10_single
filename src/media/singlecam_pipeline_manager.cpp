@@ -256,8 +256,8 @@ bool SingleCamPipelineManager::start() {
     vi_ctx_ = vi;
 
     media::MppRtspConfig rtsp_cfg;
-    rtsp_cfg.width = cfg.camera_width;
-    rtsp_cfg.height = cfg.camera_height;
+    rtsp_cfg.width = (cfg.rtsp_width > 0) ? cfg.rtsp_width : cfg.camera_width;
+    rtsp_cfg.height = (cfg.rtsp_height > 0) ? cfg.rtsp_height : cfg.camera_height;
     rtsp_cfg.fps = cfg.rtsp_fps;
     rtsp_cfg.gop = cfg.rtsp_gop;
     rtsp_cfg.port = cfg.rtsp_port;
@@ -268,9 +268,14 @@ bool SingleCamPipelineManager::start() {
     rtsp_cfg.slice_split = cfg.rtsp_slice_split;
     rtsp_cfg.slice_size_kb = cfg.rtsp_slice_size_kb;
 
-    rtsp_encoder_ = std::make_unique<media::MppRtspEncoder>(rtsp_cfg);
-    if (!rtsp_encoder_->start()) {
-        std::cerr << "[SingleCam] Warning: MppRtspEncoder failed to start\n";
+    {
+        std::lock_guard<std::mutex> lock(rtsp_enc_mutex_);
+        rtsp_encoder_ = std::make_unique<media::MppRtspEncoder>(rtsp_cfg);
+        if (!rtsp_encoder_->start()) {
+            std::cerr << "[SingleCam] Warning: MppRtspEncoder failed to start\n";
+            Log::get("RTSP")->warn("MppRtspEncoder failed to start ({}x{} {})",
+                                   rtsp_cfg.width, rtsp_cfg.height, rtsp_cfg.codec);
+        }
     }
 
     initPersistentJpegEncoder();
@@ -282,6 +287,9 @@ bool SingleCamPipelineManager::start() {
 
     triggerHome();
     caf_service_.start();
+    Log::get("Pipeline")->info("SingleCam pipeline started: cam={}x{} rtsp={}x{} ({} {}kbps)",
+                               cfg.camera_width, cfg.camera_height, rtsp_cfg.width, rtsp_cfg.height,
+                               rtsp_cfg.codec, rtsp_cfg.bitrate_kbps);
     return true;
 }
 
@@ -308,9 +316,12 @@ void SingleCamPipelineManager::stop() {
 
     deinitPersistentJpegEncoder();
 
-    if (rtsp_encoder_) {
-        rtsp_encoder_->stop();
-        rtsp_encoder_.reset();
+    {
+        std::lock_guard<std::mutex> lock(rtsp_enc_mutex_);
+        if (rtsp_encoder_) {
+            rtsp_encoder_->stop();
+            rtsp_encoder_.reset();
+        }
     }
 
     if (vi_ctx_) {
@@ -377,9 +388,11 @@ void SingleCamPipelineManager::runHomeSequence() {
         target_zoom_mag_.store(1.00f);
         home_state_.store(static_cast<int>(HomeState::READY));
         std::cout << "[SingleCam] Async homing completed: zoom=-399, focus=-715 (1.00X)\n";
+        Log::get("Motor")->info("Async homing completed: zoom=-399, focus=-715 (1.00X)");
     } else {
         home_state_.store(static_cast<int>(HomeState::FAILED));
         std::cerr << "[SingleCam] Async homing FAILED\n";
+        Log::get("Motor")->warn("Async homing FAILED");
     }
 }
 
@@ -403,6 +416,7 @@ bool SingleCamPipelineManager::setTargetZoom(float mag) {
         target_zoom_mag_.store(mag);
         zoom_req_seq_.fetch_add(1, std::memory_order_release);
     }
+    Log::get("Zoom")->info("Target optical zoom set to {:.2f}X", mag);
     zoom_cv_.notify_one();
     return true;
 }
@@ -433,8 +447,12 @@ bool SingleCamPipelineManager::setRoi(int cx, int cy, int size) {
         const uint16_t win_w = static_cast<uint16_t>(clamped_size);
         const uint16_t win_h = static_cast<uint16_t>(clamped_size);
         RkaiqAfAdapter::updateRoiWindow(aiq_ctx_, win_x, win_y, win_w, win_h);
-        RkaiqAfAdapter::updateAeWindow(aiq_ctx_, win_x, win_y, win_w, win_h);
+        if (cfg.roi_ae_sync) {
+            RkaiqAfAdapter::updateAeWindow(aiq_ctx_, win_x, win_y, win_w, win_h);
+        }
     }
+    Log::get("ROI")->info("ROI updated: center=({}, {}), size={}, ae_sync={}",
+                          clamped_cx, clamped_cy, clamped_size, cfg.roi_ae_sync ? "on" : "off");
     return true;
 }
 
@@ -518,9 +536,11 @@ void SingleCamPipelineManager::runAfTask(bool force_global, bool post_zoom_fast)
             const float best = std::max({res.fv0, res.fv_plus, res.fv_minus});
             last_best_fv_.store(best);
             model.updateValidChannel(motor_->readZoomPosition(), motor_->getCurrentStep(), 30, 1.30f);
+            Log::get("AF")->info("3-point fast sweep succeeded: step={}, fv={:.2f}", motor_->getCurrentStep(), best);
             finish();
             return;
         }
+        Log::get("AF")->info("3-point fast sweep fell back to HillClimbingAf");
     }
 
     if (af_engine_) {
@@ -606,9 +626,12 @@ void SingleCamPipelineManager::motorWorkerLoop() {
             current_zoom_mag_.store(model.magForZoomStep(motor_->readZoomPosition()));
         }
         motor_->streamStop("zoom_worker");
-        current_zoom_mag_.store(model.magForZoomStep(motor_->readZoomPosition()));
+        const float final_mag = model.magForZoomStep(motor_->readZoomPosition());
+        current_zoom_mag_.store(final_mag);
         zooming_.store(false);
         lease.release();
+        Log::get("Zoom")->info("Optical zoom reached {:.2f}X (zoom_step={}, focus_step={})",
+                               final_mag, motor_->readZoomPosition(), motor_->getCurrentStep());
 
         if (zoom_req_seq_.load(std::memory_order_acquire) == my_seq && running_.load()) {
             const HillClimbingConfig af_cfg = getAfConfig();
@@ -640,8 +663,11 @@ void SingleCamPipelineManager::captureLoop() {
         fps_frames++;
 
         const M10ServerConfig cfg = getServerConfig();
-        if (rtsp_encoder_) {
-            rtsp_encoder_->pushV4l2DmaBuf(buf->export_fd, cfg.camera_width, cfg.camera_height);
+        {
+            std::lock_guard<std::mutex> lock(rtsp_enc_mutex_);
+            if (rtsp_encoder_) {
+                rtsp_encoder_->pushV4l2DmaBuf(buf->export_fd, cfg.camera_width, cfg.camera_height);
+            }
         }
 
         bool need_snap = false;
@@ -785,6 +811,115 @@ HillClimbingConfig SingleCamPipelineManager::getAfConfig() const {
 M10ServerConfig SingleCamPipelineManager::getServerConfig() const {
     std::lock_guard<std::mutex> lock(cfg_mutex_);
     return srv_cfg_;
+}
+
+bool SingleCamPipelineManager::reconfigureRtsp(const media::MppRtspConfig &new_cfg, std::string &err_msg) {
+    M10ServerConfig cur_srv = getServerConfig();
+    media::MppRtspConfig old_cfg;
+    old_cfg.width = (cur_srv.rtsp_width > 0) ? cur_srv.rtsp_width : cur_srv.camera_width;
+    old_cfg.height = (cur_srv.rtsp_height > 0) ? cur_srv.rtsp_height : cur_srv.camera_height;
+    old_cfg.fps = cur_srv.rtsp_fps;
+    old_cfg.gop = cur_srv.rtsp_gop;
+    old_cfg.port = cur_srv.rtsp_port;
+    old_cfg.mount_path = cur_srv.rtsp_path;
+    old_cfg.codec = cur_srv.rtsp_codec;
+    old_cfg.rc_mode = cur_srv.rtsp_rc_mode;
+    old_cfg.bitrate_kbps = cur_srv.rtsp_bitrate_kbps;
+    old_cfg.slice_split = cur_srv.rtsp_slice_split;
+    old_cfg.slice_size_kb = cur_srv.rtsp_slice_size_kb;
+
+    {
+        std::lock_guard<std::mutex> lock(rtsp_enc_mutex_);
+        if (rtsp_encoder_) {
+            rtsp_encoder_->stop();
+            rtsp_encoder_.reset();
+        }
+
+        auto next_enc = std::make_unique<media::MppRtspEncoder>(new_cfg);
+        if (!next_enc->start()) {
+            err_msg = "Failed to start MppRtspEncoder with new configuration";
+            Log::get("RTSP")->warn("RTSP reconfigure failed ({}x{} {} {}kbps), rolling back to {}x{} {}",
+                                   new_cfg.width, new_cfg.height, new_cfg.codec, new_cfg.bitrate_kbps,
+                                   old_cfg.width, old_cfg.height, old_cfg.codec);
+            auto rollback_enc = std::make_unique<media::MppRtspEncoder>(old_cfg);
+            if (rollback_enc->start()) {
+                rtsp_encoder_ = std::move(rollback_enc);
+            } else {
+                Log::get("RTSP")->warn("RTSP rollback also failed to start");
+            }
+            return false;
+        }
+        rtsp_encoder_ = std::move(next_enc);
+    }
+
+    HillClimbingConfig af_snapshot;
+    M10ServerConfig srv_snapshot;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_.rtsp_width = new_cfg.width;
+        srv_cfg_.rtsp_height = new_cfg.height;
+        srv_cfg_.rtsp_port = new_cfg.port;
+        srv_cfg_.rtsp_path = new_cfg.mount_path;
+        srv_cfg_.rtsp_codec = new_cfg.codec;
+        srv_cfg_.rtsp_rc_mode = new_cfg.rc_mode;
+        srv_cfg_.rtsp_fps = new_cfg.fps;
+        srv_cfg_.rtsp_gop = new_cfg.gop;
+        srv_cfg_.rtsp_bitrate_kbps = new_cfg.bitrate_kbps;
+        srv_cfg_.rtsp_slice_split = new_cfg.slice_split;
+        srv_cfg_.rtsp_slice_size_kb = new_cfg.slice_size_kb;
+        srv_snapshot = srv_cfg_;
+        af_snapshot = af_cfg_;
+    }
+
+    if (!srv_snapshot.config_file_path.empty()) {
+        if (!M10ConfigLoader::saveToFile(srv_snapshot.config_file_path, af_snapshot, srv_snapshot)) {
+            Log::get("RTSP")->warn("RTSP reconfigured in memory, but failed to save {}", srv_snapshot.config_file_path);
+        }
+    }
+
+    Log::get("RTSP")->info("RTSP reconfigured: {}x{} {} {} {}kbps {}fps gop={} port={} path={}",
+                           new_cfg.width, new_cfg.height, new_cfg.codec, new_cfg.rc_mode,
+                           new_cfg.bitrate_kbps, new_cfg.fps, new_cfg.gop, new_cfg.port, new_cfg.mount_path);
+    return true;
+}
+
+int SingleCamPipelineManager::getRtspClientCount() const {
+    std::lock_guard<std::mutex> lock(rtsp_enc_mutex_);
+    return rtsp_encoder_ ? rtsp_encoder_->getClientCount() : 0;
+}
+
+bool SingleCamPipelineManager::isRtspRunning() const {
+    std::lock_guard<std::mutex> lock(rtsp_enc_mutex_);
+    return rtsp_encoder_ ? rtsp_encoder_->isRunning() : false;
+}
+
+void SingleCamPipelineManager::setRoiAeSync(bool enabled) {
+    M10ServerConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_.roi_ae_sync = enabled;
+        cfg = srv_cfg_;
+    }
+    if (aiq_ctx_) {
+        if (enabled) {
+            int cx = 0, cy = 0, sz = 0;
+            getRoi(cx, cy, sz);
+            const int half = sz / 2;
+            const uint16_t win_x = static_cast<uint16_t>(clampEven(cx - half, 0, cfg.camera_width - sz));
+            const uint16_t win_y = static_cast<uint16_t>(clampEven(cy - half, 0, cfg.camera_height - sz));
+            RkaiqAfAdapter::updateAeWindow(aiq_ctx_, win_x, win_y, static_cast<uint16_t>(sz), static_cast<uint16_t>(sz));
+        } else {
+            RkaiqAfAdapter::updateAeWindow(aiq_ctx_, 0, 0,
+                                           static_cast<uint16_t>(cfg.camera_width),
+                                           static_cast<uint16_t>(cfg.camera_height));
+        }
+    }
+    Log::get("ROI")->info("ROI AE sync {}", enabled ? "enabled (follow AF ROI)" : "disabled (full-frame AE)");
+}
+
+bool SingleCamPipelineManager::isRoiAeSyncEnabled() const {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    return srv_cfg_.roi_ae_sync;
 }
 
 } // namespace af

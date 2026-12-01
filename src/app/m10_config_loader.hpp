@@ -25,6 +25,8 @@ struct M10ServerConfig {
     int http_port{8088};
     int rtsp_port{554};
     std::string rtsp_path{"/live/0"};
+    int rtsp_width{4000};
+    int rtsp_height{3000};
     std::string rtsp_codec{"h265"};
     std::string rtsp_rc_mode{"cbr"};
     int rtsp_fps{30};
@@ -42,6 +44,7 @@ struct M10ServerConfig {
     int roi_cx{2000};
     int roi_cy{1500};
     int roi_size{512};
+    bool roi_ae_sync{true};
 
     // Single-camera 4000x3000 capture & 1280x960 4:3 preview
     std::string camera_device{"/dev/video22"};

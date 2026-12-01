@@ -17,6 +17,8 @@
             <span id="badgeAf" class="badge badge-idle">AF: IDLE</span>
             <span id="badgeCaf" class="badge badge-idle">CAF: OFF</span>
             <span id="roiSyncStatus" class="badge badge-idle">已同步 ROI</span>
+            <button id="btnOpenRtspModal" class="btn btn-sm">RTSP 配置</button>
+            <button id="btnOpenNetModal" class="btn btn-sm">网络配置</button>
         </div>
     </header>
 
@@ -91,6 +93,11 @@
                     <button class="btn btn-step" data-delta="50">+50</button>
                 </div>
                 <div class="inline-field">
+                    <label id="absFocusLabel" for="absFocusInput">绝对步数 (-750~622):</label>
+                    <input id="absFocusInput" type="number" min="-750" max="622" step="1" value="0">
+                    <button id="btnMoveFocusAbs" class="btn btn-sm">跳转</button>
+                </div>
+                <div class="inline-field">
                     <label for="roiSizeInput">ROI 尺寸 (128~1600):</label>
                     <input id="roiSizeInput" type="number" min="128" max="1600" step="2" value="1066">
                     <span id="valRoiSizeSidebar" class="mono">1066 × 1066</span>
@@ -99,14 +106,176 @@
                     <button id="btnApplyRoiSize" class="btn btn-sm">更新尺寸</button>
                     <button id="btnCenterRoi" class="btn btn-sm">重置中心 (2000,1500)</button>
                 </div>
+                <label class="toggle-item" style="margin-top:4px;font-size:0.84rem;">
+                    <input id="chkRoiAeSync" type="checkbox" checked>
+                    <span>ROI 联动测光 (AE)</span>
+                </label>
             </section>
 
             <section class="panel control-card">
-                <h3>运行日志</h3>
+                <div class="panel-header" style="margin-bottom:8px;">
+                    <h3 style="margin:0;">运行日志</h3>
+                    <button id="btnClearLog" class="btn btn-sm">清空</button>
+                </div>
                 <div id="logBox" class="log-box mono"></div>
             </section>
         </aside>
     </main>
+
+    <!-- 网络配置弹窗 -->
+    <div id="netConfigModal" class="modal-backdrop hidden">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3>网络配置 (eth0)</h3>
+                <button id="btnCloseNetModal" class="btn btn-sm">关闭</button>
+            </div>
+            <div class="modal-body">
+                <div class="modal-status-row mono">
+                    网卡状态: <strong id="netLinkInfo">--</strong>
+                </div>
+                <div class="form-row">
+                    <label>IP 模式:</label>
+                    <div class="radio-group">
+                        <label><input type="radio" name="netMode" value="static" checked> 静态 IP</label>
+                        <label><input type="radio" name="netMode" value="dhcp"> DHCP 自动获取</label>
+                    </div>
+                </div>
+                <div class="form-grid">
+                    <div class="form-row">
+                        <label for="netIpInput">IP 地址</label>
+                        <input id="netIpInput" type="text" placeholder="192.168.110.247">
+                    </div>
+                    <div class="form-row">
+                        <label for="netMaskInput">子网掩码</label>
+                        <input id="netMaskInput" type="text" placeholder="255.255.255.0">
+                    </div>
+                    <div class="form-row">
+                        <label for="netGwInput">默认网关 (Gateway)</label>
+                        <input id="netGwInput" type="text" placeholder="192.168.110.1">
+                    </div>
+                    <div class="form-row">
+                        <label for="netDns1Input">主 DNS</label>
+                        <input id="netDns1Input" type="text" placeholder="223.5.5.5">
+                    </div>
+                    <div class="form-row">
+                        <label for="netDns2Input">备 DNS</label>
+                        <input id="netDns2Input" type="text" placeholder="114.114.114.114">
+                    </div>
+                </div>
+                <div id="netModalMsg" class="modal-msg"></div>
+            </div>
+            <div class="modal-footer">
+                <button id="btnCancelNetModal" class="btn">取消</button>
+                <button id="btnApplyNetConfig" class="btn btn-primary">应用网络设置</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 静态 IP 切换 5 秒倒计时遮罩 -->
+    <div id="netRedirectOverlay" class="modal-backdrop hidden">
+        <div class="modal-card" style="max-width:420px;text-align:center;">
+            <h3>网络配置已下发</h3>
+            <p id="netRedirectMsg" style="color:var(--muted);font-size:0.9rem;">正在重启网卡并切换地址...</p>
+            <div id="netRedirectCountdown" class="mono" style="font-size:1.8rem;font-weight:700;margin:12px 0;color:var(--accent);">5s</div>
+        </div>
+    </div>
+
+    <!-- RTSP 编码配置弹窗 -->
+    <div id="rtspConfigModal" class="modal-backdrop hidden">
+        <div class="modal-card" style="max-width:560px;">
+            <div class="modal-header">
+                <h3>RTSP 编码与推流配置</h3>
+                <button id="btnCloseRtspModal" class="btn btn-sm">关闭</button>
+            </div>
+            <div class="modal-body">
+                <div class="rtsp-url-box">
+                    <div class="mono" id="rtspModalUrl" style="word-break:break-all;flex:1;">--</div>
+                    <button id="btnCopyRtspUrl" class="btn btn-sm">复制地址</button>
+                </div>
+                <div id="rtspModalStatus" class="modal-status-row mono">状态: -- | 客户端数: 0</div>
+                <div class="form-grid">
+                    <div class="form-row" style="grid-column:span 2;">
+                        <label for="rtspResolutionSelect">输出分辨率</label>
+                        <select id="rtspResolutionSelect">
+                            <option value="4000x3000">4000×3000 (12MP 4:3 原生)</option>
+                            <option value="2560x1920">2560×1920 (5MP 4:3)</option>
+                            <option value="1920x1440">1920×1440 (3MP 4:3)</option>
+                            <option value="1280x960">1280×960 (1.2MP 4:3)</option>
+                            <option value="3840x2160">3840×2160 (4K UHD 16:9 居中裁切)</option>
+                            <option value="2560x1440">2560×1440 (2K QHD 16:9 居中裁切)</option>
+                            <option value="1920x1080">1920×1080 (1080P 16:9 居中裁切)</option>
+                        </select>
+                    </div>
+                    <div class="form-row">
+                        <label for="rtspCodecSelect">编码格式</label>
+                        <select id="rtspCodecSelect">
+                            <option value="h265">H.265 (HEVC)</option>
+                            <option value="h264">H.264 (AVC)</option>
+                        </select>
+                    </div>
+                    <div class="form-row">
+                        <label for="rtspRcSelect">码率控制</label>
+                        <select id="rtspRcSelect">
+                            <option value="cbr">CBR (定码率)</option>
+                            <option value="vbr">VBR (变码率)</option>
+                        </select>
+                    </div>
+                    <div class="form-row" style="grid-column:span 2;">
+                        <label for="rtspBitrateInput">目标码率 (kbps)</label>
+                        <div class="bitrate-row">
+                            <input id="rtspBitrateInput" type="number" min="2000" max="100000" step="500" value="40000">
+                            <div class="bitrate-presets">
+                                <button type="button" class="btn btn-sm btn-bitrate" data-kbps="8000">8M</button>
+                                <button type="button" class="btn btn-sm btn-bitrate" data-kbps="16000">16M</button>
+                                <button type="button" class="btn btn-sm btn-bitrate" data-kbps="24000">24M</button>
+                                <button type="button" class="btn btn-sm btn-bitrate" data-kbps="32000">32M</button>
+                                <button type="button" class="btn btn-sm btn-bitrate" data-kbps="40000">40M</button>
+                                <button type="button" class="btn btn-sm btn-bitrate" data-kbps="50000">50M</button>
+                                <button type="button" class="btn btn-sm btn-bitrate" data-kbps="60000">60M</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="form-row">
+                        <label for="rtspFpsSelect">帧率 (FPS)</label>
+                        <select id="rtspFpsSelect">
+                            <option value="10">10 fps</option>
+                            <option value="15">15 fps</option>
+                            <option value="20">20 fps</option>
+                            <option value="25">25 fps</option>
+                            <option value="30">30 fps</option>
+                        </select>
+                    </div>
+                    <div class="form-row">
+                        <label for="rtspGopInput">I 帧间隔 (GOP)</label>
+                        <input id="rtspGopInput" type="number" min="1" max="300" value="30">
+                    </div>
+                    <div class="form-row">
+                        <label class="toggle-item" style="margin-top:18px;">
+                            <input id="rtspSliceSplitChk" type="checkbox" checked>
+                            <span>大 I 帧分片 (Slice Split)</span>
+                        </label>
+                    </div>
+                    <div class="form-row">
+                        <label for="rtspSliceSizeInput">分片大小 (KB)</label>
+                        <input id="rtspSliceSizeInput" type="number" min="64" max="2048" value="500">
+                    </div>
+                    <div class="form-row">
+                        <label for="rtspPortInput">RTSP 端口</label>
+                        <input id="rtspPortInput" type="number" min="1" max="65535" value="554">
+                    </div>
+                    <div class="form-row">
+                        <label for="rtspPathInput">推流路径</label>
+                        <input id="rtspPathInput" type="text" value="/live/0">
+                    </div>
+                </div>
+                <div id="rtspModalMsg" class="modal-msg"></div>
+            </div>
+            <div class="modal-footer">
+                <button id="btnCancelRtspModal" class="btn">取消</button>
+                <button id="btnApplyRtspConfig" class="btn btn-primary">应用并重启推流</button>
+            </div>
+        </div>
+    </div>
 
     <script src="js/app_state.js"></script>
     <script src="js/stream_viewer.js"></script>
