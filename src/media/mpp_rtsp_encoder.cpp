@@ -340,6 +340,15 @@ void MppRtspEncoder::pushV4l2DmaBuf(int src_dma_fd, int src_w, int src_h) {
         return;
     }
 
+    if (cfg_.fps > 0 && cfg_.fps < 30) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto min_interval = std::chrono::microseconds(1000000 / cfg_.fps);
+        if (last_push_time_.time_since_epoch().count() != 0 && (now - last_push_time_) < min_interval) {
+            return;
+        }
+        last_push_time_ = now;
+    }
+
     int slot_idx = -1;
     {
         std::lock_guard<std::mutex> lock(pool_mutex_);

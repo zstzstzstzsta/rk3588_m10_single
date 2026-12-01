@@ -4,6 +4,7 @@
 #include <rkdv_m10_lens/m10_sdk.h>
 #include <rkdv_m10_lens/m10_zoom_tracking.hpp>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
@@ -137,7 +138,9 @@ std::vector<std::string> readResolvConfDns() {
         std::string key, val;
         if (ss >> key >> val) {
             if (key == "nameserver" && isValidIpv4(val)) {
-                servers.push_back(val);
+                if (std::find(servers.begin(), servers.end(), val) == servers.end()) {
+                    servers.push_back(val);
+                }
             }
         }
     }
@@ -468,8 +471,16 @@ std::string AfHttpServer::buildRtspUrl(const HttpRequest &req) const {
         host = detectPrimaryIpv4();
     }
 
+    int rtsp_port = 554;
+    std::string rtsp_path;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        rtsp_port = srv_cfg_.rtsp_port;
+        rtsp_path = srv_cfg_.rtsp_path;
+    }
+
     std::ostringstream ss;
-    ss << "rtsp://" << host << ":" << srv_cfg_.rtsp_port << srv_cfg_.rtsp_path;
+    ss << "rtsp://" << host << ":" << rtsp_port << rtsp_path;
     return ss.str();
 }
 
@@ -502,13 +513,19 @@ void AfHttpServer::registerRoutes() {
         if (stats_provider_) {
             snap = stats_provider_->getLiveSnapshot();
         }
-        int roi_cx = srv_cfg_.roi_cx;
-        int roi_cy = srv_cfg_.roi_cy;
-        int roi_size = srv_cfg_.roi_size;
+        M10ServerConfig cfg_snap;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            cfg_snap = srv_cfg_;
+        }
+
+        int roi_cx = cfg_snap.roi_cx;
+        int roi_cy = cfg_snap.roi_cy;
+        int roi_size = cfg_snap.roi_size;
         if (pipeline_) {
             pipeline_->getRoi(roi_cx, roi_cy, roi_size);
         }
-        const float zoom_mag = pipeline_ ? pipeline_->getCurrentZoom() : srv_cfg_.min_zoom_mag;
+        const float zoom_mag = pipeline_ ? pipeline_->getCurrentZoom() : cfg_snap.min_zoom_mag;
         const float target_zoom = pipeline_ ? pipeline_->getTargetZoom() : zoom_mag;
         const int zoom_step = motor_ ? motor_->readZoomPosition() : -399;
         const int focus_step = motor_ ? motor_->getCurrentStep() : -715;
@@ -519,14 +536,14 @@ void AfHttpServer::registerRoutes() {
             {"single_cam", true},
             {"dualcam_enabled", false},
             {"digital_zoom_enabled", false},
-            {"frame_w", srv_cfg_.camera_width},
-            {"frame_h", srv_cfg_.camera_height},
-            {"preview_w", srv_cfg_.preview_width},
-            {"preview_h", srv_cfg_.preview_height},
+            {"frame_w", cfg_snap.camera_width},
+            {"frame_h", cfg_snap.camera_height},
+            {"preview_w", cfg_snap.preview_width},
+            {"preview_h", cfg_snap.preview_height},
             {"zoom", zoom_mag},
             {"target_zoom", target_zoom},
-            {"min_zoom", srv_cfg_.min_zoom_mag},
-            {"max_zoom", srv_cfg_.max_zoom_mag},
+            {"min_zoom", cfg_snap.min_zoom_mag},
+            {"max_zoom", cfg_snap.max_zoom_mag},
             {"zoom_step", zoom_step},
             {"focus_step", focus_step},
             {"position_valid", pos_valid},
@@ -547,12 +564,12 @@ void AfHttpServer::registerRoutes() {
             {"caf_enabled", pipeline_ ? pipeline_->cafService().isEnabled() : false},
             {"caf_state", pipeline_ ? pipeline_->cafService().getState() : "OFF"},
             {"rtsp_url", buildRtspUrl(req)},
-            {"rtsp_codec", srv_cfg_.rtsp_codec},
-            {"rtsp_slice_split", srv_cfg_.rtsp_slice_split},
-            {"rtsp_slice_size_kb", srv_cfg_.rtsp_slice_size_kb},
-            {"rtsp_bitrate_kbps", srv_cfg_.rtsp_bitrate_kbps},
-            {"rtsp_fps", srv_cfg_.rtsp_fps},
-            {"rtsp_gop", srv_cfg_.rtsp_gop},
+            {"rtsp_codec", cfg_snap.rtsp_codec},
+            {"rtsp_slice_split", cfg_snap.rtsp_slice_split},
+            {"rtsp_slice_size_kb", cfg_snap.rtsp_slice_size_kb},
+            {"rtsp_bitrate_kbps", cfg_snap.rtsp_bitrate_kbps},
+            {"rtsp_fps", cfg_snap.rtsp_fps},
+            {"rtsp_gop", cfg_snap.rtsp_gop},
             {"capture_fps", pipeline_ ? pipeline_->getCaptureFps() : 0.0}
         };
         return HttpResponse::json(j);
@@ -963,23 +980,27 @@ void AfHttpServer::registerRoutes() {
     router_.addRoute("POST", "/api/system/network", post_net_config_handler);
 
     router_.addRoute("GET", "/api/rtsp/config", [this](const HttpRequest &req) {
-        std::lock_guard<std::mutex> lock(cfg_mutex_);
-        const int rw = (srv_cfg_.rtsp_width > 0) ? srv_cfg_.rtsp_width : srv_cfg_.camera_width;
-        const int rh = (srv_cfg_.rtsp_height > 0) ? srv_cfg_.rtsp_height : srv_cfg_.camera_height;
+        M10ServerConfig cfg_snap;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            cfg_snap = srv_cfg_;
+        }
+        const int rw = (cfg_snap.rtsp_width > 0) ? cfg_snap.rtsp_width : cfg_snap.camera_width;
+        const int rh = (cfg_snap.rtsp_height > 0) ? cfg_snap.rtsp_height : cfg_snap.camera_height;
         return HttpResponse::json({
             {"ok", true},
             {"rtsp_url", buildRtspUrl(req)},
-            {"rtsp_port", srv_cfg_.rtsp_port},
-            {"rtsp_path", srv_cfg_.rtsp_path},
+            {"rtsp_port", cfg_snap.rtsp_port},
+            {"rtsp_path", cfg_snap.rtsp_path},
             {"rtsp_width", rw},
             {"rtsp_height", rh},
-            {"rtsp_codec", srv_cfg_.rtsp_codec},
-            {"rtsp_rc_mode", srv_cfg_.rtsp_rc_mode},
-            {"rtsp_bitrate_kbps", srv_cfg_.rtsp_bitrate_kbps},
-            {"rtsp_fps", srv_cfg_.rtsp_fps},
-            {"rtsp_gop", srv_cfg_.rtsp_gop},
-            {"rtsp_slice_split", srv_cfg_.rtsp_slice_split},
-            {"rtsp_slice_size_kb", srv_cfg_.rtsp_slice_size_kb},
+            {"rtsp_codec", cfg_snap.rtsp_codec},
+            {"rtsp_rc_mode", cfg_snap.rtsp_rc_mode},
+            {"rtsp_bitrate_kbps", cfg_snap.rtsp_bitrate_kbps},
+            {"rtsp_fps", cfg_snap.rtsp_fps},
+            {"rtsp_gop", cfg_snap.rtsp_gop},
+            {"rtsp_slice_split", cfg_snap.rtsp_slice_split},
+            {"rtsp_slice_size_kb", cfg_snap.rtsp_slice_size_kb},
             {"client_count", pipeline_ ? pipeline_->getRtspClientCount() : 0},
             {"running", pipeline_ ? pipeline_->isRtspRunning() : false}
         });

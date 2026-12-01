@@ -96,6 +96,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> total_bytes_sent_{0};
     std::chrono::steady_clock::time_point last_stat_time_;
+    std::chrono::steady_clock::time_point last_push_time_{};
 };
 
 } // namespace media

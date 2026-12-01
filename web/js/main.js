@@ -122,7 +122,7 @@
         btn.addEventListener('click', async () => {
             const delta = Number(btn.dataset.delta || 0);
             const res = await postJson('/api/af/step', { delta });
-            if (res.ok) addLog('STEP', res.data.focus_step, state.liveFv, `delta=${delta}`);
+            if (!res.ok) addLog('STEP_ERR', state.currentStep, state.liveFv, res.data.msg || `HTTP ${res.status}`);
         });
     });
 
@@ -189,9 +189,7 @@
             return;
         }
         const res = await postJson('/api/af/moveto', { step: Math.round(step) });
-        if (res.ok) {
-            addLog('MOVETO', res.data.focus_step, state.liveFv, `target=${Math.round(step)}`);
-        } else {
+        if (!res.ok) {
             addLog('MOVETO_ERR', state.currentStep, state.liveFv, res.data.msg || `HTTP ${res.status}`);
         }
     }
