@@ -54,10 +54,11 @@ int main() {
     assert(srv_cfg.rtsp_slice_size_kb == 500);
     assert(srv_cfg.rtsp_width == 4000);
     assert(srv_cfg.rtsp_height == 3000);
-    assert(srv_cfg.roi_ae_sync == true);
+    assert(srv_cfg.roi_ae_sync == false);
     assert(srv_cfg.parfocal_track == true);
+    assert(af_cfg.caf_enabled == false);
     assert(std::fabs(srv_cfg.last_zoom_mag - 1.00f) < 0.01f);
-    assert(srv_cfg.last_focus_step == -715);
+    assert(srv_cfg.last_focus_step == -716);
     assert(af_cfg.zoom_focus_map_enabled == true);
     assert(af_cfg.zoom_focus_formula_enabled == true);
     assert(af_cfg.zoom_focus_ranges.size() == 15);

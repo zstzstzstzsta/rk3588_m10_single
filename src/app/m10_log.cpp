@@ -181,7 +181,7 @@ void configureSinks() {
     g_sinks.push_back(web);
 
     if (envFlag("M10_LOG_TO_FILE", true)) {
-        const std::string path = envOr("M10_LOG_FILE", "/userdata/rk3588_m10_af/logs/app.log");
+        const std::string path = envOr("M10_LOG_FILE", "/userdata/rk3588_m10_single/logs/app.log");
         if (!path.empty()) {
             std::error_code ec;
             const auto parent = std::filesystem::path(path).parent_path();

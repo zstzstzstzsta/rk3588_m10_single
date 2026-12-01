@@ -175,7 +175,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
         server_cfg.last_zoom_mag = std::isfinite(z)
             ? std::clamp(z, server_cfg.min_zoom_mag, server_cfg.max_zoom_mag)
             : server_cfg.min_zoom_mag;
-        const int f = iniparser_getint(ini, "motor:last_focus_step", -715);
+        const int f = iniparser_getint(ini, "motor:last_focus_step", -716);
         server_cfg.last_focus_step = std::clamp(f, server_cfg.min_focus_step, server_cfg.max_focus_step);
     }
 
@@ -236,7 +236,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     server_cfg.roi_cx = iniparser_getint(ini, "af:roi_cx", server_cfg.camera_width / 2);
     server_cfg.roi_cy = iniparser_getint(ini, "af:roi_cy", server_cfg.camera_height / 2);
     server_cfg.roi_size = std::clamp(iniparser_getint(ini, "af:roi_size", 512), 32, std::min(server_cfg.camera_width, server_cfg.camera_height));
-    server_cfg.roi_ae_sync = (iniparser_getboolean(ini, "af:roi_ae_sync", 1) != 0);
+    server_cfg.roi_ae_sync = (iniparser_getboolean(ini, "af:roi_ae_sync", 0) != 0);
     server_cfg.parfocal_track = (iniparser_getboolean(ini, "af:parfocal_track", 1) != 0);
 
     af_cfg.skip_frames = std::clamp(iniparser_getint(ini, "af:skip_frames", 2), 0, 10);
@@ -258,7 +258,7 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     af_cfg.skip_coarse_sweep = (iniparser_getboolean(ini, "af:skip_coarse_sweep", 1) != 0);
     af_cfg.post_zoom_af_mode = iniparser_getstring(ini, "af:post_zoom_af_mode", "fast");
 
-    af_cfg.caf_enabled = (iniparser_getboolean(ini, "af:caf_enabled", 1) != 0);
+    af_cfg.caf_enabled = (iniparser_getboolean(ini, "af:caf_enabled", 0) != 0);
     af_cfg.caf_drop_ratio = static_cast<float>(iniparser_getdouble(ini, "af:caf_drop_ratio", 0.20));
     af_cfg.caf_drop_min_diff = static_cast<float>(iniparser_getdouble(ini, "af:caf_drop_min_diff", 2.0));
     af_cfg.caf_confirm_cycles = std::max(1, iniparser_getint(ini, "af:caf_confirm_cycles", 2));

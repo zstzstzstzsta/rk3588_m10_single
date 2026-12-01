@@ -44,10 +44,10 @@ struct M10ServerConfig {
     int roi_cx{2000};
     int roi_cy{1500};
     int roi_size{512};
-    bool roi_ae_sync{true};
+    bool roi_ae_sync{false};
     bool parfocal_track{true};
     float last_zoom_mag{1.00f};
-    int last_focus_step{-715};
+    int last_focus_step{-716};
 
     // Single-camera 4000x3000 capture & 1280x960 4:3 preview
     std::string camera_device{"/dev/video22"};

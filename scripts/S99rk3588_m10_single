@@ -16,19 +16,22 @@
 #   3  `status` only: service is not running
 #
 # Optional environment overrides:
-#   DAEMON    full path of the server binary
-#   WORKDIR   working directory of the daemon
-#   PIDFILE   pid file path
-#   CONFIG    configuration file handed to the daemon via --config
-#   LOGFILE   stdout/stderr log file
+#   DAEMON           full path of the server binary
+#   WORKDIR          working directory of the daemon
+#   PIDFILE          pid file path
+#   WATCHDOG_PIDFILE watchdog pid file path
+#   CONFIG           configuration file handed to the daemon via --config
+#   LOGFILE          stdout/stderr log file
 # ==============================================================================
 
 NAME="rk3588_m10_single"
 
 WORKDIR="${WORKDIR:-/userdata/rk3588_m10_single}"
 PIDFILE="${PIDFILE:-/var/run/rk3588_m10_single.pid}"
+WATCHDOG_PIDFILE="${WATCHDOG_PIDFILE:-/var/run/rk3588_m10_single_wd.pid}"
 CONFIG="${CONFIG:-${WORKDIR}/af_config.ini}"
 LOGFILE="${LOGFILE:-${WORKDIR}/logs/rk3588_m10_single.log}"
+DECISION_LOG="${DECISION_LOG:-${WORKDIR}/af_decision_log.csv}"
 
 # Graceful stop budget in seconds before SIGKILL is issued.
 STOP_TIMEOUT="${STOP_TIMEOUT:-5}"
@@ -38,6 +41,22 @@ STOP_TIMEOUT="${STOP_TIMEOUT:-5}"
 # failed and the daemon is relaunched (see LOCK_START_ATTEMPTS).
 LOCK_WAIT_TIMEOUT="${LOCK_WAIT_TIMEOUT:-15}"
 LOCK_START_ATTEMPTS="${LOCK_START_ATTEMPTS:-2}"
+
+# Watchdog & log-cap tuning (no /dev/watchdog on board kernel).
+WD_POLL_INTERVAL="${WD_POLL_INTERVAL:-5}"
+WD_GRACE_SEC="${WD_GRACE_SEC:-30}"
+WD_HEALTH_INTERVAL="${WD_HEALTH_INTERVAL:-20}"
+WD_HEALTH_FAIL_THRESHOLD="${WD_HEALTH_FAIL_THRESHOLD:-3}"
+WD_HEALTH_URL="${WD_HEALTH_URL:-http://127.0.0.1:8088/api/af/stats}"
+WD_RAPID_WINDOW_SEC="${WD_RAPID_WINDOW_SEC:-60}"
+WD_RAPID_MAX_RESTARTS="${WD_RAPID_MAX_RESTARTS:-5}"
+WD_RAPID_BACKOFF_SEC="${WD_RAPID_BACKOFF_SEC:-15}"
+LOG_MAX_BYTES="${LOG_MAX_BYTES:-10485760}"
+LOG_KEEP_BYTES="${LOG_KEEP_BYTES:-1048576}"
+DECISION_LOG_MAX_BYTES="${DECISION_LOG_MAX_BYTES:-5242880}"
+DECISION_LOG_KEEP_BYTES="${DECISION_LOG_KEEP_BYTES:-524288}"
+
+SCRIPT_SELF="$0"
 
 # Daemon resolution order:
 #   1. explicit DAEMON override
@@ -59,6 +78,70 @@ DAEMON_NAME="$(basename "${DAEMON}")"
 
 log() {
     echo "[${NAME}] $*"
+}
+
+wd_log() {
+    _ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'unknown-time')"
+    printf '[%s] [watchdog] %s\n' "${_ts}" "$*" >> "${LOGFILE}" 2>/dev/null || true
+}
+
+# A pid is usable only when it is numeric and /proc/<pid> still exists.
+pid_alive() {
+    _p="$1"
+    [ -n "${_p}" ] || return 1
+    case "${_p}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -d "/proc/${_p}" ]
+}
+
+# Stop any legacy dual-camera processes (rk3588_m10_af / m10_af_server) so they
+# cannot contend for the camera, ISP, HTTP/RTSP ports, or focus/zoom motors.
+stop_conflicting_dualcam() {
+    _pids=""
+    for _d in /proc/[0-9]*; do
+        _p="${_d#/proc/}"
+        [ "${_p}" = "$$" ] && continue
+        [ -r "${_d}/comm" ] || continue
+        _comm="$(cat "${_d}/comm" 2>/dev/null)"
+        _cmd=""
+        if [ -r "${_d}/cmdline" ]; then
+            _cmd="$(tr '\0' ' ' < "${_d}/cmdline" 2>/dev/null)"
+        fi
+        case "${_comm}:${_cmd}" in
+            *rk3588_m10_af*|*m10_af_server*)
+                _pids="${_pids} ${_p}"
+                ;;
+        esac
+    done
+
+    [ -n "${_pids}" ] || return 0
+
+    log "stopping conflicting dual-camera process(es):${_pids}"
+    for _p in ${_pids}; do
+        kill -TERM "${_p}" 2>/dev/null || true
+    done
+
+    _i=0
+    while [ "${_i}" -lt 3 ]; do
+        _still=""
+        for _p in ${_pids}; do
+            if pid_alive "${_p}"; then
+                _still="${_still} ${_p}"
+            fi
+        done
+        [ -n "${_still}" ] || return 0
+        sleep 1
+        _i=$((_i + 1))
+    done
+
+    for _p in ${_pids}; do
+        if pid_alive "${_p}"; then
+            kill -KILL "${_p}" 2>/dev/null || true
+        fi
+    done
+    sleep 1
+    return 0
 }
 
 # This daemon owns the ISP in-process (RKAIQ ISP Owner mode) and takes the
@@ -120,19 +203,10 @@ launch_daemon() {
     fi
 }
 
-# A pid is usable only when it is numeric and /proc/<pid> still exists.
-pid_alive() {
-    _p="$1"
-    [ -n "${_p}" ] || return 1
-    case "${_p}" in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    [ -d "/proc/${_p}" ]
-}
-
 read_pidfile() {
-    [ -f "${PIDFILE}" ] || return 1
-    _pid="$(cat "${PIDFILE}" 2>/dev/null)"
+    _pf="${1:-${PIDFILE}}"
+    [ -f "${_pf}" ] || return 1
+    _pid="$(cat "${_pf}" 2>/dev/null)"
     [ -n "${_pid}" ] || return 1
     printf '%s' "${_pid}"
 }
@@ -156,7 +230,7 @@ find_running_pid() {
 }
 
 running_pid() {
-    if _pid="$(read_pidfile)"; then
+    if _pid="$(read_pidfile "${PIDFILE}")"; then
         if pid_alive "${_pid}"; then
             printf '%s' "${_pid}"
             return 0
@@ -165,17 +239,221 @@ running_pid() {
     find_running_pid
 }
 
+watchdog_running_pid() {
+    if _wd_pid="$(read_pidfile "${WATCHDOG_PIDFILE}")"; then
+        if pid_alive "${_wd_pid}"; then
+            _cmd="$(tr '\0' ' ' < "/proc/${_wd_pid}/cmdline" 2>/dev/null || true)"
+            case "${_cmd}" in
+                *__watchdog*)
+                    printf '%s' "${_wd_pid}"
+                    return 0
+                    ;;
+            esac
+        fi
+    fi
+    return 1
+}
+
+start_watchdog() {
+    _wd_pid="$(watchdog_running_pid)"
+    if [ -n "${_wd_pid}" ]; then
+        return 0
+    fi
+    rm -f "${WATCHDOG_PIDFILE}" 2>/dev/null || true
+    mkdir -p "$(dirname "${WATCHDOG_PIDFILE}")" 2>/dev/null || true
+    if command -v nohup >/dev/null 2>&1; then
+        nohup "${SCRIPT_SELF}" __watchdog >/dev/null 2>&1 < /dev/null &
+    else
+        "${SCRIPT_SELF}" __watchdog >/dev/null 2>&1 < /dev/null &
+    fi
+    _wd_pid="$!"
+    echo "${_wd_pid}" > "${WATCHDOG_PIDFILE}" 2>/dev/null || true
+    return 0
+}
+
+stop_watchdog() {
+    _wd_pid="$(watchdog_running_pid)"
+    if [ -z "${_wd_pid}" ]; then
+        rm -f "${WATCHDOG_PIDFILE}" 2>/dev/null || true
+        return 0
+    fi
+
+    rm -f "${WATCHDOG_PIDFILE}" 2>/dev/null || true
+    kill -TERM "${_wd_pid}" 2>/dev/null || true
+    _i=0
+    while [ "${_i}" -lt 3 ]; do
+        pid_alive "${_wd_pid}" || break
+        sleep 1
+        _i=$((_i + 1))
+    done
+    if pid_alive "${_wd_pid}"; then
+        kill -KILL "${_wd_pid}" 2>/dev/null || true
+        sleep 1
+    fi
+    return 0
+}
+
+cap_file_size() {
+    _file="$1"
+    _max_bytes="$2"
+    _keep_bytes="$3"
+    [ -f "${_file}" ] || return 0
+    _sz="$(wc -c < "${_file}" 2>/dev/null || echo 0)"
+    case "${_sz}" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ "${_sz}" -le "${_max_bytes}" ]; then
+        return 0
+    fi
+    _tmp="${_file}.wdtrim.$$"
+    if command -v tail >/dev/null 2>&1 && tail -c "${_keep_bytes}" "${_file}" > "${_tmp}" 2>/dev/null; then
+        # Write back onto the existing inode so open append FDs keep writing cleanly.
+        cat "${_tmp}" > "${_file}" 2>/dev/null || true
+        rm -f "${_tmp}" 2>/dev/null || true
+    elif command -v truncate >/dev/null 2>&1; then
+        rm -f "${_tmp}" 2>/dev/null || true
+        truncate -s 0 "${_file}" 2>/dev/null || true
+    else
+        rm -f "${_tmp}" 2>/dev/null || true
+        : > "${_file}" 2>/dev/null || true
+    fi
+    wd_log "trimmed ${_file} from ${_sz} bytes (cap ${_max_bytes})"
+}
+
+check_health_once() {
+    _resp=""
+    if command -v wget >/dev/null 2>&1; then
+        _resp="$(wget -q -O - -T 5 "${WD_HEALTH_URL}" 2>/dev/null)" || return 1
+    elif command -v curl >/dev/null 2>&1; then
+        _resp="$(curl -sf --max-time 5 "${WD_HEALTH_URL}" 2>/dev/null)" || return 1
+    else
+        return 0
+    fi
+
+    case "${_resp}" in
+        *'"ok":true'*) ;;
+        *) return 1 ;;
+    esac
+
+    _fps="$(printf '%s' "${_resp}" | sed -n 's/.*"capture_fps":\([0-9.]*\).*/\1/p')"
+    [ -n "${_fps}" ] || return 1
+    awk "BEGIN { exit !(${_fps} > 0) }" 2>/dev/null || return 1
+    return 0
+}
+
+kill_daemon_gracefully() {
+    _p="$1"
+    [ -n "${_p}" ] || return 0
+    pid_alive "${_p}" || return 0
+    kill -TERM "${_p}" 2>/dev/null || true
+    _i=0
+    while [ "${_i}" -lt "${STOP_TIMEOUT}" ]; do
+        pid_alive "${_p}" || break
+        sleep 1
+        _i=$((_i + 1))
+    done
+    if pid_alive "${_p}"; then
+        kill -KILL "${_p}" 2>/dev/null || true
+        sleep 1
+    fi
+}
+
+run_watchdog() {
+    trap 'exit 0' TERM INT
+    _start_ts="$(date +%s 2>/dev/null || echo 0)"
+    _last_health_ts=0
+    _health_fails=0
+    _restart_history=""
+
+    wd_log "started (pid $$)"
+
+    while :; do
+        sleep "${WD_POLL_INTERVAL}"
+
+        # Exit immediately if stop_watchdog removed or superseded our pidfile.
+        [ -f "${WATCHDOG_PIDFILE}" ] || exit 0
+        _cur_wd_pid="$(cat "${WATCHDOG_PIDFILE}" 2>/dev/null || true)"
+        [ "${_cur_wd_pid}" = "$$" ] || exit 0
+
+        cap_file_size "${LOGFILE}" "${LOG_MAX_BYTES}" "${LOG_KEEP_BYTES}"
+        cap_file_size "${DECISION_LOG}" "${DECISION_LOG_MAX_BYTES}" "${DECISION_LOG_KEEP_BYTES}"
+
+        _now="$(date +%s 2>/dev/null || echo 0)"
+        _pid="$(running_pid)"
+
+        if [ -z "${_pid}" ]; then
+            wd_log "daemon not running, preparing restart"
+
+            # Prune restart timestamps older than WD_RAPID_WINDOW_SEC.
+            _recent=""
+            _count=0
+            for _ts in ${_restart_history}; do
+                if [ $((_now - _ts)) -le "${WD_RAPID_WINDOW_SEC}" ]; then
+                    _recent="${_recent} ${_ts}"
+                    _count=$((_count + 1))
+                fi
+            done
+
+            if [ "${_count}" -ge "${WD_RAPID_MAX_RESTARTS}" ]; then
+                wd_log "rapid crash protection (${_count} restarts in ${WD_RAPID_WINDOW_SEC}s), backing off ${WD_RAPID_BACKOFF_SEC}s"
+                sleep "${WD_RAPID_BACKOFF_SEC}"
+            else
+                sleep 2
+            fi
+
+            [ -f "${WATCHDOG_PIDFILE}" ] || exit 0
+            _cur_wd_pid="$(cat "${WATCHDOG_PIDFILE}" 2>/dev/null || true)"
+            [ "${_cur_wd_pid}" = "$$" ] || exit 0
+
+            stop_conflicting_dualcam >/dev/null 2>&1 || true
+            release_oem_3a_daemon >/dev/null 2>&1 || true
+            cd "${WORKDIR}" 2>/dev/null || true
+            launch_daemon
+            _new_pid="$!"
+            echo "${_new_pid}" > "${PIDFILE}" 2>/dev/null || true
+
+            _now="$(date +%s 2>/dev/null || echo 0)"
+            _restart_history="${_recent} ${_now}"
+            _start_ts="${_now}"
+            _last_health_ts=0
+            _health_fails=0
+            wd_log "restarted daemon (pid ${_new_pid})"
+            continue
+        fi
+
+        # Business health probe after initial grace period.
+        if [ $((_now - _start_ts)) -ge "${WD_GRACE_SEC}" ] && \
+           [ $((_now - _last_health_ts)) -ge "${WD_HEALTH_INTERVAL}" ]; then
+            _last_health_ts="${_now}"
+            if check_health_once; then
+                _health_fails=0
+            else
+                _health_fails=$((_health_fails + 1))
+                wd_log "health probe failed (${_health_fails}/${WD_HEALTH_FAIL_THRESHOLD})"
+                if [ "${_health_fails}" -ge "${WD_HEALTH_FAIL_THRESHOLD}" ]; then
+                    wd_log "health check failed, restarting daemon (pid ${_pid})"
+                    kill_daemon_gracefully "${_pid}"
+                    rm -f "${PIDFILE}" 2>/dev/null || true
+                    _health_fails=0
+                fi
+            fi
+        fi
+    done
+}
+
 do_start() {
     _pid="$(running_pid)"
     if [ -n "${_pid}" ]; then
         echo "${_pid}" > "${PIDFILE}" 2>/dev/null || true
+        start_watchdog
         log "already running (pid ${_pid})"
         return 0
     fi
 
     rm -f "${PIDFILE}" 2>/dev/null || true
 
-    # Must happen before the daemon starts: the AIQ lock is not ours to share.
+    # Must happen before the daemon starts: prevent dual-cam / OEM 3A lock conflicts.
+    stop_conflicting_dualcam
     release_oem_3a_daemon
 
     # Lock CPU and devfreq clocks to maximum performance for predictable AF latency.
@@ -234,6 +512,7 @@ do_start() {
         fi
 
         if pid_alive "${_pid}" && ! aiq_lock_stuck "${_pid}"; then
+            start_watchdog
             log "started (pid ${_pid})"
             return 0
         fi
@@ -259,6 +538,9 @@ do_start() {
 }
 
 do_stop() {
+    # Always stop the watchdog first so it cannot respawn the daemon during stop.
+    stop_watchdog
+
     _pid="$(running_pid)"
     if [ -z "${_pid}" ]; then
         rm -f "${PIDFILE}" 2>/dev/null || true
@@ -266,25 +548,7 @@ do_stop() {
         return 0
     fi
 
-    kill -TERM "${_pid}" 2>/dev/null || true
-
-    _i=0
-    while [ "${_i}" -lt "${STOP_TIMEOUT}" ]; do
-        pid_alive "${_pid}" || break
-        sleep 1
-        _i=$((_i + 1))
-    done
-
-    if pid_alive "${_pid}"; then
-        log "graceful stop timed out after ${STOP_TIMEOUT}s, sending SIGKILL"
-        kill -KILL "${_pid}" 2>/dev/null || true
-        _i=0
-        while [ "${_i}" -lt 2 ]; do
-            pid_alive "${_pid}" || break
-            sleep 1
-            _i=$((_i + 1))
-        done
-    fi
+    kill_daemon_gracefully "${_pid}"
 
     rm -f "${PIDFILE}" 2>/dev/null || true
     if pid_alive "${_pid}"; then
@@ -297,13 +561,22 @@ do_stop() {
 
 do_status() {
     _pid="$(running_pid)"
+    _wd_pid="$(watchdog_running_pid)"
     if [ -n "${_pid}" ]; then
         echo "${_pid}" > "${PIDFILE}" 2>/dev/null || true
-        log "running (pid ${_pid})"
+        if [ -n "${_wd_pid}" ]; then
+            log "running (pid ${_pid}, watchdog pid ${_wd_pid})"
+        else
+            log "running (pid ${_pid}, watchdog not running)"
+        fi
         return 0
     fi
     rm -f "${PIDFILE}" 2>/dev/null || true
-    log "not running"
+    if [ -n "${_wd_pid}" ]; then
+        log "not running (watchdog pid ${_wd_pid})"
+    else
+        log "not running (watchdog not running)"
+    fi
     return 3
 }
 
@@ -324,6 +597,9 @@ case "${1:-}" in
         ;;
     status)
         do_status
+        ;;
+    __watchdog)
+        run_watchdog
         ;;
     *)
         echo "Usage: $(basename "$0") {start|stop|restart|status}" >&2

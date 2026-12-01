@@ -488,6 +488,9 @@ make_remote_script() {
         printf "LOG_FILE='%s'\n" "${REMOTE_LOG}"
         printf "PID_FILE='%s'\n" "${REMOTE_PID}"
         printf "CAPTURE_DIR='%s'\n" "${REMOTE_CAPTURE_DIR}"
+        printf "INIT_SCRIPT='%s'\n" "${REMOTE_SERVICE_SCRIPT}"
+        printf "INIT_PID_FILE='%s'\n" "${REMOTE_INIT_PID}"
+        printf "WATCHDOG_PID_FILE='/var/run/rk3588_m10_single_wd.pid'\n"
         cat <<'HELPERS'
 pid_matches() {
     p="$1"
@@ -562,6 +565,19 @@ stop_pid() {
         sleep 1
     fi
 }
+# Stop watchdog and SysVinit service first so it cannot respawn during deployment
+if [ -x "$INIT_SCRIPT" ]; then
+    DAEMON="$BIN" WORKDIR="$REMOTE_DIR" CONFIG="$CONFIG" PIDFILE="$INIT_PID_FILE" "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+fi
+if [ -f "$WATCHDOG_PID_FILE" ]; then
+    WD_PID=$(cat "$WATCHDOG_PID_FILE" 2>/dev/null || true)
+    rm -f "$WATCHDOG_PID_FILE" 2>/dev/null || true
+    if [ -n "$WD_PID" ] && [ -d "/proc/$WD_PID" ]; then
+        kill "$WD_PID" 2>/dev/null || true
+        sleep 1
+        [ -d "/proc/$WD_PID" ] && kill -9 "$WD_PID" 2>/dev/null || true
+    fi
+fi
 # Kill conflicting 3A server to guarantee M10 exclusive ISP ownership
 killall -9 rkaiq_3A_server 2>/dev/null || true
 pkill -9 -f rkaiq_3A_server 2>/dev/null || true
@@ -644,6 +660,19 @@ if [ -n "$EXISTING" ] && [ -d "/proc/$EXISTING" ]; then
     exit 0
 fi
 rm -f "$PID_FILE"
+if [ -x "$INIT_SCRIPT" ]; then
+    if DAEMON="$BIN" WORKDIR="$REMOTE_DIR" CONFIG="$CONFIG" PIDFILE="$INIT_PID_FILE" "$INIT_SCRIPT" start; then
+        if [ -f "$INIT_PID_FILE" ]; then
+            cp -f "$INIT_PID_FILE" "$PID_FILE" 2>/dev/null || true
+            PID=$(cat "$INIT_PID_FILE" 2>/dev/null || true)
+            echo "M10_START_OK pid=$PID"
+            exit 0
+        fi
+    fi
+    echo "M10_START_FAIL init-script"
+    tail -n 30 "${REMOTE_DIR}/logs/rk3588_m10_single.log" 2>/dev/null || true
+    exit 1
+fi
 if [ -f "$LOG_FILE" ]; then
     SIZE=$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
     if [ "$SIZE" -gt 5242880 ]; then
@@ -720,6 +749,53 @@ ensure_remote_dirs() {
 # the other artifacts, so a partially written file can never be left behind.
 deploy_service_script() {
     [ -f "${LOCAL_SERVICE_SCRIPT}" ] || die "Service script not found: ${LOCAL_SERVICE_SCRIPT}"
+
+    # Isolate and disable any conflicting dual-camera SysVinit scripts (S*rk3588_m10_af* / S*m10_af*)
+    # so rcS never starts the dual-camera daemon before single-cam.
+    local disable_script output
+    disable_script="$(make_remote_script <<EOF
+INIT_DIR='${REMOTE_INIT_DIR}'
+for pat in "\${INIT_DIR}"/S*rk3588_m10_af* "\${INIT_DIR}"/S*m10_af*; do
+    [ -e "\$pat" ] || continue
+    base=\$(basename "\$pat")
+    echo "[ISOLATE] Disabling conflicting dual-cam init script: \$pat"
+    if [ -x "\$pat" ]; then
+        "\$pat" stop >/dev/null 2>&1 || true
+    fi
+    rm -f "/etc/rc.d/\${base}" 2>/dev/null || true
+    chmod a-x "\$pat" 2>/dev/null || true
+    mv -f "\$pat" "\${INIT_DIR}/disabled_\${base}" 2>/dev/null || true
+done
+for pat in /etc/rc.d/S*rk3588_m10_af* /etc/rc.d/S*m10_af*; do
+    [ -e "\$pat" ] || continue
+    rm -f "\$pat" 2>/dev/null || true
+done
+for d in /proc/[0-9]*; do
+    p=\${d#/proc/}
+    [ "\$p" = "\$\$" ] && continue
+    [ -r "\$d/comm" ] || continue
+    comm=\$(cat "\$d/comm" 2>/dev/null)
+    cmd=\$(tr '\0' ' ' < "\$d/cmdline" 2>/dev/null || true)
+    case "\${comm}:\${cmd}" in
+        *rk3588_m10_af*|*m10_af_server*)
+            echo "[ISOLATE] Stopping residual dual-cam process pid=\$p"
+            kill -TERM "\$p" 2>/dev/null || true
+            i=0
+            while [ -d "/proc/\$p" ] && [ "\$i" -lt 3 ]; do
+                sleep 1
+                i=\$((i + 1))
+            done
+            [ -d "/proc/\$p" ] && kill -KILL "\$p" 2>/dev/null || true
+            ;;
+    esac
+done
+EOF
+)"
+    output="$(run_remote_script "${disable_script}" || true)"
+    rm -f "${disable_script}"
+    if [ -n "${output}" ]; then
+        printf '%s\n' "${output}"
+    fi
 
     # Clean up any legacy or rogue backup/typo files in /etc/init.d matching ${SERVICE_SCRIPT_NAME}*
     # (e.g. S99rk3588_m10_single.bak or ,,.) so SysVinit rcS never executes duplicate instances.
