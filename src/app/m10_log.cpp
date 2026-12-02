@@ -24,8 +24,15 @@ void propagateM10EnvToLixin() {
     };
     bridge("M10_LOG_LEVEL", "LIXIN_LOG_LEVEL");
     bridge("M10_LOG_TO_FILE", "LIXIN_LOG_TO_FILE");
+    bridge("M10_LOG_TO_CONSOLE", "LIXIN_LOG_TO_CONSOLE");
     bridge("M10_LOG_MODULES", "LIXIN_LOG_MODULES");
     bridge("M10_LOG_EXCLUDES", "LIXIN_LOG_EXCLUDES");
+
+    // Default M10 log level to info (not LixinLogger's debug default) when unset
+    const char *eff_level = std::getenv("LIXIN_LOG_LEVEL");
+    if (!eff_level || eff_level[0] == '\0') {
+        setenv("LIXIN_LOG_LEVEL", "info", 0);
+    }
 
     const char *m10_file = std::getenv("M10_LOG_FILE");
     const char *lixin_file = std::getenv("LIXIN_LOG_FILE");
@@ -35,10 +42,13 @@ void propagateM10EnvToLixin() {
             : ((m10_file && m10_file[0] != '\0')
                    ? std::string(m10_file)
                    : std::string("/userdata/rk3588_m10_single/logs/app.log"));
-    std::error_code ec;
-    const auto parent = std::filesystem::path(target_path).parent_path();
-    if (!parent.empty()) {
-        std::filesystem::create_directories(parent, ec);
+
+    if (!LixinLogger::detail::is_env_disabled(std::getenv("LIXIN_LOG_TO_FILE"))) {
+        std::error_code ec;
+        const auto parent = std::filesystem::path(target_path).parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent, ec);
+        }
     }
     LixinLogger::set_log_file_path(target_path);
 }
