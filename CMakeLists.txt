@@ -39,7 +39,7 @@ else()
     message(WARNING "rkaiq stats headers not found: hardware media/RKAIQ will be compiled in stub/host mode")
 endif()
 
-set(LIXIN_CXX_UTILS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../lixin_cxx_utils" CACHE PATH "Path to lixin_cxx_utils (spdlog headers)")
+set(LIXIN_CXX_UTILS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../lixin_cxx_utils" CACHE PATH "Path to lixin_cxx_utils (log_utils & spdlog headers)")
 if(NOT EXISTS "${LIXIN_CXX_UTILS_DIR}/3rd_party/spdlog/spdlog.h")
     if(DEFINED ENV{HOME} AND EXISTS "$ENV{HOME}/Projects/lixin_cxx_utils/3rd_party/spdlog/spdlog.h")
         set(LIXIN_CXX_UTILS_DIR "$ENV{HOME}/Projects/lixin_cxx_utils")
@@ -59,6 +59,22 @@ set(RKDV_AF_CORE_RKAIQ_INCLUDE_DIRS "${RKAIQ_INCLUDE_DIRS}" CACHE STRING "" FORC
 add_subdirectory(3rd_party/rkdv_af_core)
 add_subdirectory(3rd_party/rkdv_m10_lens)
 
+set(RKDV_AF_RUNTIME_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(RKDV_AF_RUNTIME_ENABLE_HTTP ON CACHE BOOL "" FORCE)
+set(RKDV_AF_RUNTIME_ENABLE_RTSP_PACKETIZER ON CACHE BOOL "" FORCE)
+set(RKDV_AF_RUNTIME_ENABLE_M10_RUNTIME ON CACHE BOOL "" FORCE)
+if(M10_ENABLE_RKAIQ AND RKAIQ_STATS_HEADER)
+    set(RKDV_AF_RUNTIME_ENABLE_STREAM_VIDEO_OUT ON CACHE BOOL "" FORCE)
+    set(RKDV_AF_RUNTIME_ENABLE_MPP_ENCODER ON CACHE BOOL "" FORCE)
+else()
+    set(RKDV_AF_RUNTIME_ENABLE_STREAM_VIDEO_OUT OFF CACHE BOOL "" FORCE)
+    set(RKDV_AF_RUNTIME_ENABLE_MPP_ENCODER OFF CACHE BOOL "" FORCE)
+endif()
+set(RKDV_AF_RUNTIME_JSON_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/json" CACHE PATH "" FORCE)
+set(RKDV_AF_RUNTIME_RTSP_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/rtsp/include" CACHE PATH "" FORCE)
+set(RKDV_AF_RUNTIME_RKAIQ_INCLUDE_DIRS "${RKAIQ_INCLUDE_DIRS}" CACHE STRING "" FORCE)
+add_subdirectory(3rd_party/rkdv_af_runtime)
+
 # Layer 1: interfaces
 add_library(m10_single_interfaces INTERFACE)
 target_include_directories(m10_single_interfaces INTERFACE
@@ -71,19 +87,17 @@ target_include_directories(m10_single_interfaces INTERFACE
 target_compile_features(m10_single_interfaces INTERFACE cxx_std_17)
 target_link_libraries(m10_single_interfaces INTERFACE
     rkdv_af_core_interfaces
+    rkdv_af_runtime_interfaces
     rkdv_m10_lens
     rkdv_m10_lens_af_profile
 )
 
-# Layer 2: app support (config, log, stats provider, caf service)
+# Layer 2: app support (config, LixinLogger bridge, shared rkdv_m10_runtime)
 add_library(m10_single_app STATIC
     3rd_party/iniparser/iniparser.c
     3rd_party/iniparser/dictionary.c
     src/app/m10_config_loader.cpp
     src/app/m10_log.cpp
-    src/app/m10_isp_stats_client.cpp
-    src/app/m10_af_stats_provider.cpp
-    src/app/caf_service.cpp
 )
 set_source_files_properties(
     3rd_party/iniparser/iniparser.c
@@ -94,11 +108,13 @@ target_include_directories(m10_single_app
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src/app
         ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/iniparser
+        ${LIXIN_CXX_UTILS_DIR}
         ${LIXIN_CXX_UTILS_DIR}/3rd_party
 )
 target_link_libraries(m10_single_app PUBLIC
     m10_single_interfaces
     rkdv_af_core
+    rkdv_m10_runtime
     Threads::Threads
 )
 if(TARGET rkdv_af_rkaiq)
@@ -106,22 +122,19 @@ if(TARGET rkdv_af_rkaiq)
 endif()
 
 # Layer 3: MPP RTSP packetizer / encoder & SingleCam pipeline
-add_library(m10_single_media STATIC
-    src/media/mpp_rtsp_packetizer.cpp
-)
+add_library(m10_single_media STATIC)
 target_include_directories(m10_single_media PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/media
     ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/rtsp/include
 )
 target_link_libraries(m10_single_media PUBLIC
     m10_single_app
+    rkdv_mpp_rtsp_packetizer
     Threads::Threads
 )
 
 if(M10_ENABLE_RKAIQ AND RKAIQ_STATS_HEADER)
     target_sources(m10_single_media PRIVATE
-        src/media/stream_video_out.c
-        src/media/mpp_rtsp_encoder.cpp
         src/media/rockit_jpeg_venc.cpp
         src/media/singlecam_pipeline_manager.cpp
     )
@@ -130,6 +143,8 @@ if(M10_ENABLE_RKAIQ AND RKAIQ_STATS_HEADER)
         ${RKAIQ_INCLUDE_DIRS}
     )
     target_link_libraries(m10_single_media PUBLIC
+        rkdv_stream_video_out
+        rkdv_mpp_rtsp_encoder
         rga
         rockchip_mpp
         rockit
@@ -148,14 +163,14 @@ endif()
 add_executable(m10_single_server
     src/main.cpp
     src/http/af_http_server.cpp
-    src/http/af_http_router.cpp
 )
 target_include_directories(m10_single_server PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/http
     ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/json
+    ${LIXIN_CXX_UTILS_DIR}
     ${LIXIN_CXX_UTILS_DIR}/3rd_party
 )
-target_link_libraries(m10_single_server PRIVATE m10_single_media)
+target_link_libraries(m10_single_server PRIVATE m10_single_media rkdv_af_http)
 
 if(M10_SINGLE_BUILD_TESTS)
     enable_testing()
@@ -163,15 +178,15 @@ if(M10_SINGLE_BUILD_TESTS)
     add_executable(test_singlecam_contract
         tests/unit/test_singlecam_contract.cpp
         src/http/af_http_server.cpp
-        src/http/af_http_router.cpp
     )
     target_include_directories(test_singlecam_contract PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/http
         ${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/json
+        ${LIXIN_CXX_UTILS_DIR}
         ${LIXIN_CXX_UTILS_DIR}/3rd_party
     )
     target_compile_definitions(test_singlecam_contract PRIVATE M10_SINGLE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(test_singlecam_contract PRIVATE m10_single_media)
+    target_link_libraries(test_singlecam_contract PRIVATE m10_single_media rkdv_af_http)
     add_test(NAME test_singlecam_contract COMMAND test_singlecam_contract WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
     add_executable(test_mpp_rtsp_packetizer
