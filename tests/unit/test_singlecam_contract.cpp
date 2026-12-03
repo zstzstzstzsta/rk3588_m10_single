@@ -460,6 +460,141 @@ int main() {
         assert(dt_ms < 60);
     }
 
+    // ---- Exposure configuration contract ----
+    {
+        // (1) [exposure] defaults survive a load -> save -> load round trip with
+        //     sub-millisecond precision (0.25 / 0.50 ms).
+        HillClimbingConfig exp_af;
+        M10ServerConfig exp_srv;
+        assert(M10ConfigLoader::loadFromFile(runtime_tmp_ini, exp_af, exp_srv));
+        assert(exp_srv.exposure.mode == "auto");
+        assert(exp_srv.exposure.ae_range_custom == false);
+        assert(std::fabs(exp_srv.exposure.ae_min_time_ms - 0.10f) < 1e-4f);
+        assert(std::fabs(exp_srv.exposure.ae_max_time_ms - 33.00f) < 1e-4f);
+        assert(std::fabs(exp_srv.exposure.ae_max_gain - 16.00f) < 1e-4f);
+        assert(std::fabs(exp_srv.exposure.manual_time_ms - 2.00f) < 1e-4f);
+
+        exp_srv.exposure.ae_min_time_ms = 0.25f;
+        exp_srv.exposure.ae_max_time_ms = 2.00f;
+        exp_srv.exposure.manual_time_ms = 0.50f;
+        const std::string exp_ini = "/tmp/test_singlecam_exposure_roundtrip.ini";
+        assert(M10ConfigLoader::saveToFile(exp_ini, exp_af, exp_srv));
+        HillClimbingConfig exp_af2;
+        M10ServerConfig exp_srv2;
+        assert(M10ConfigLoader::loadFromFile(exp_ini, exp_af2, exp_srv2));
+        assert(std::fabs(exp_srv2.exposure.ae_min_time_ms - 0.25f) < 1e-4f);
+        assert(std::fabs(exp_srv2.exposure.ae_max_time_ms - 2.00f) < 1e-4f);
+        assert(std::fabs(exp_srv2.exposure.manual_time_ms - 0.50f) < 1e-4f);
+        std::remove(exp_ini.c_str());
+
+        // (2) GET /api/exposure/config exposes config + hw_limits + live.
+        HttpRequest exp_get;
+        exp_get.method = "GET";
+        exp_get.path = "/api/exposure/config";
+        HttpResponse exp_resp = server.dispatchRequestForTest(exp_get);
+        assert(exp_resp.status_code == 200);
+        auto ej = nlohmann::json::parse(exp_resp.body);
+        assert(ej["ok"] == true && ej["mode"] == "auto");
+        assert(ej.contains("ae_min_time_ms") && ej.contains("ae_max_time_ms"));
+        assert(ej.contains("ae_min_gain") && ej.contains("ae_max_gain"));
+        assert(ej.contains("manual_time_ms") && ej.contains("manual_gain"));
+        assert(ej.contains("roi_ae_sync"));
+        assert(ej["hw_limits"].contains("from_hardware"));
+        assert(ej["hw_limits"]["min_time_ms"].get<float>() > 0.0f);
+        assert(ej["live"].contains("exp_time_ms"));
+
+        // (3) Auto short-shutter range is accepted and persisted.
+        HttpRequest exp_post;
+        exp_post.method = "POST";
+        exp_post.path = "/api/exposure/config";
+        exp_post.body = R"({"mode":"auto","ae_range_custom":true,"ae_min_time_ms":0.10,"ae_max_time_ms":2.00,"ae_min_gain":1.0,"ae_max_gain":8.0})";
+        exp_resp = server.dispatchRequestForTest(exp_post);
+        assert(exp_resp.status_code == 200);
+        auto exp_ok = nlohmann::json::parse(exp_resp.body);
+        assert(exp_ok["ae_range_custom"] == true);
+        assert(std::fabs(exp_ok["ae_max_time_ms"].get<float>() - 2.00f) < 1e-4f);
+        {
+            HillClimbingConfig chk_af;
+            M10ServerConfig chk_srv;
+            assert(M10ConfigLoader::loadFromFile(runtime_tmp_ini, chk_af, chk_srv));
+            assert(chk_srv.exposure.ae_range_custom == true);
+            assert(std::fabs(chk_srv.exposure.ae_max_time_ms - 2.00f) < 1e-4f);
+            assert(std::fabs(chk_srv.exposure.ae_max_gain - 8.00f) < 1e-4f);
+        }
+
+        // (4) Manual exposure is accepted; /api/af/stats reflects it.
+        exp_post.body = R"({"mode":"manual","manual_time_ms":0.50,"manual_gain":1.5})";
+        exp_resp = server.dispatchRequestForTest(exp_post);
+        assert(exp_resp.status_code == 200);
+        {
+            HttpRequest stats_req;
+            stats_req.method = "GET";
+            stats_req.path = "/api/af/stats";
+            HttpResponse stats_resp = server.dispatchRequestForTest(stats_req);
+            assert(stats_resp.status_code == 200);
+            auto sj = nlohmann::json::parse(stats_resp.body);
+            assert(sj["exp_mode"] == "manual");
+            assert(std::fabs(sj["exp_time_ms"].get<float>() - 0.50f) < 1e-3f);
+            assert(std::fabs(sj["exp_gain"].get<float>() - 1.50f) < 1e-3f);
+        }
+
+        // (5) Invalid payloads are rejected with 400.
+        for (const char *bad_exp : {
+                 R"({"mode":"hdr"})",
+                 R"({"mode":"auto","ae_max_time_ms":50.0})",
+                 R"({"mode":"auto","ae_min_time_ms":0.0})",
+                 R"({"mode":"auto","ae_range_custom":true,"ae_min_time_ms":4.0,"ae_max_time_ms":2.0})",
+                 R"({"mode":"auto","ae_min_gain":8.0,"ae_max_gain":2.0})",
+                 R"({"mode":"auto","ae_min_gain":0.5})",
+                 R"({"mode":"manual","manual_gain":0.2})",
+                 R"({"mode":123})",
+                 R"({"mode":"auto","ae_max_time_ms":"fast"})"
+             }) {
+            exp_post.body = bad_exp;
+            assert(server.dispatchRequestForTest(exp_post).status_code == 400);
+        }
+
+        // (6) reset restores auto mode with the IQ default range.
+        exp_post.body = R"({"reset": true})";
+        exp_resp = server.dispatchRequestForTest(exp_post);
+        assert(exp_resp.status_code == 200);
+        auto reset_ok = nlohmann::json::parse(exp_resp.body);
+        assert(reset_ok["mode"] == "auto");
+        assert(reset_ok["ae_range_custom"] == false);
+        {
+            HillClimbingConfig chk_af;
+            M10ServerConfig chk_srv;
+            assert(M10ConfigLoader::loadFromFile(runtime_tmp_ini, chk_af, chk_srv));
+            assert(chk_srv.exposure.mode == "auto");
+            assert(chk_srv.exposure.ae_range_custom == false);
+        }
+
+        // (7) Cross-route anti-rollback: saving AF config afterwards must keep the
+        //     exposure section (the HTTP cache is synced from the pipeline).
+        exp_post.body = R"({"mode":"auto","ae_range_custom":true,"ae_min_time_ms":0.50,"ae_max_time_ms":1.00})";
+        assert(server.dispatchRequestForTest(exp_post).status_code == 200);
+
+        HttpRequest af_cfg_post;
+        af_cfg_post.method = "POST";
+        af_cfg_post.path = "/api/af/config";
+        af_cfg_post.body = R"({"roi_ae_sync":true})";
+        assert(server.dispatchRequestForTest(af_cfg_post).status_code == 200);
+
+        {
+            HillClimbingConfig chk_af;
+            M10ServerConfig chk_srv;
+            assert(M10ConfigLoader::loadFromFile(runtime_tmp_ini, chk_af, chk_srv));
+            assert(chk_srv.roi_ae_sync == true);
+            assert(chk_srv.exposure.ae_range_custom == true);
+            assert(std::fabs(chk_srv.exposure.ae_min_time_ms - 0.50f) < 1e-4f);
+            assert(std::fabs(chk_srv.exposure.ae_max_time_ms - 1.00f) < 1e-4f);
+        }
+
+        // Restore auto/full range so the remaining checks keep a neutral baseline.
+        exp_post.body = R"({"reset": true})";
+        assert(server.dispatchRequestForTest(exp_post).status_code == 200);
+    }
+
     std::remove(runtime_tmp_ini.c_str());
     RkaiqAfAdapter::setRoiWindowHookForTesting(nullptr);
     pipeline.stop();

@@ -18,6 +18,7 @@
             <span class="subtitle">1.00X~3.24X</span>
         </div>
         <div class="status-pills topbar-actions">
+            <button id="btnOpenExposureModal" class="btn btn-topbar">曝光配置</button>
             <button id="btnOpenRtspModal" class="btn btn-topbar">RTSP 配置</button>
             <button id="btnOpenNetModal" class="btn btn-topbar">网络配置</button>
         </div>
@@ -42,6 +43,7 @@
                 <span>倍率: <strong id="valZoom">1.00X</strong></span>
                 <span>对焦步长: <strong id="valFocusStep">-716</strong></span>
                 <span>FV: <strong id="valFv">0.00</strong></span>
+                <span>曝光: <strong id="valExposure">--</strong></span>
                 <span>RTSP: <strong id="valRtspUrl">--</strong></span>
                 <span class="telemetry-break" aria-hidden="true"></span>
                 <span>对焦状态: <strong id="badgeAf">IDLE</strong></span>
@@ -175,6 +177,102 @@
             <h3>网络配置已下发</h3>
             <p id="netRedirectMsg" style="color:var(--muted);font-size:0.9rem;">正在重启网卡并切换地址...</p>
             <div id="netRedirectCountdown" class="mono" style="font-size:1.8rem;font-weight:700;margin:12px 0;color:var(--accent);">5s</div>
+        </div>
+    </div>
+
+    <!-- 曝光配置弹窗 -->
+    <div id="exposureConfigModal" class="modal-backdrop hidden">
+        <div class="modal-card" style="max-width:580px;">
+            <div class="modal-header">
+                <h3>曝光配置</h3>
+                <button id="btnCloseExposureModal" class="btn btn-sm">关闭</button>
+            </div>
+            <div class="modal-body">
+                <div id="exposureLiveStatus" class="modal-status-row mono">实时状态: --</div>
+                <div class="form-row">
+                    <label>曝光模式:</label>
+                    <div class="radio-group">
+                        <label><input type="radio" name="expMode" value="auto" checked> 自动曝光 (AE)</label>
+                        <label><input type="radio" name="expMode" value="manual"> 手动曝光 (ME)</label>
+                    </div>
+                </div>
+
+                <div id="exposureAutoPanel">
+                    <label class="toggle-item" style="font-size:0.86rem;" title="未勾选时沿用 IQ 文件中的自动曝光范围">
+                        <input id="chkAeRangeCustom" type="checkbox">
+                        <span>自定义范围限制</span>
+                    </label>
+                    <div class="form-grid" style="margin-top:8px;">
+                        <div class="form-row">
+                            <label for="aeMinTimeInput">曝光时间下限 (ms)</label>
+                            <input id="aeMinTimeInput" type="number" min="0.01" max="33" step="0.01" value="0.10">
+                        </div>
+                        <div class="form-row">
+                            <label for="aeMaxTimeInput">曝光时间上限 (ms)</label>
+                            <input id="aeMaxTimeInput" type="number" min="0.01" max="33" step="0.01" value="33.00">
+                        </div>
+                        <div class="form-row">
+                            <label for="aeMinGainInput">增益下限 (x)</label>
+                            <input id="aeMinGainInput" type="number" min="1" max="256" step="0.1" value="1.0">
+                        </div>
+                        <div class="form-row">
+                            <label for="aeMaxGainInput">增益上限 (x)</label>
+                            <input id="aeMaxGainInput" type="number" min="1" max="256" step="0.1" value="16.0">
+                        </div>
+                        <div class="form-row" style="grid-column:span 2;">
+                            <label>常用短快门上限定档</label>
+                            <div class="bitrate-presets" id="aeQuickShutterBar">
+                                <button type="button" class="btn btn-sm btn-ae-quick" data-ms="0.25">0.25ms (1/4000)</button>
+                                <button type="button" class="btn btn-sm btn-ae-quick" data-ms="0.5">0.5ms (1/2000)</button>
+                                <button type="button" class="btn btn-sm btn-ae-quick" data-ms="1">1ms (1/1000)</button>
+                                <button type="button" class="btn btn-sm btn-ae-quick" data-ms="2">2ms (1/500)</button>
+                                <button type="button" class="btn btn-sm btn-ae-quick" data-ms="4">4ms (1/250)</button>
+                                <button type="button" class="btn btn-sm btn-ae-quick" data-ms="8">8ms (1/125)</button>
+                                <button type="button" class="btn btn-sm btn-ae-quick" data-ms="33">33ms (1/30)</button>
+                            </div>
+                            <span id="aeShutterHint" class="mono" style="font-size:0.78rem;color:var(--muted);">等效快门 --</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="exposureManualPanel" class="hidden">
+                    <div class="form-row">
+                        <label for="manualTimeInput">曝光时间 (ms): <span id="manualTimeVal" class="mono">2.00</span></label>
+                        <div class="slider-row">
+                            <input id="manualTimeSlider" type="range" min="0.05" max="33" step="0.01" value="2.00">
+                            <input id="manualTimeInput" type="number" min="0.05" max="33" step="0.01" value="2.00" style="width:92px;">
+                        </div>
+                        <span id="manualShutterHint" class="mono" style="font-size:0.78rem;color:var(--muted);">等效快门 --</span>
+                    </div>
+                    <div class="form-row" style="margin-top:8px;">
+                        <label>常用快门档位</label>
+                        <div class="bitrate-presets" id="manualQuickShutterBar">
+                            <button type="button" class="btn btn-sm btn-me-quick" data-ms="0.25">0.25ms (1/4000)</button>
+                            <button type="button" class="btn btn-sm btn-me-quick" data-ms="0.5">0.5ms (1/2000)</button>
+                            <button type="button" class="btn btn-sm btn-me-quick" data-ms="1">1ms (1/1000)</button>
+                            <button type="button" class="btn btn-sm btn-me-quick" data-ms="2">2ms (1/500)</button>
+                            <button type="button" class="btn btn-sm btn-me-quick" data-ms="4">4ms (1/250)</button>
+                            <button type="button" class="btn btn-sm btn-me-quick" data-ms="8">8ms (1/125)</button>
+                            <button type="button" class="btn btn-sm btn-me-quick" data-ms="33">33ms (1/30)</button>
+                        </div>
+                    </div>
+                    <div class="form-row" style="margin-top:8px;">
+                        <label for="manualGainInput">增益 (x): <span id="manualGainVal" class="mono">1.0</span></label>
+                        <div class="slider-row">
+                            <input id="manualGainSlider" type="range" min="1" max="16" step="0.1" value="1.0">
+                            <input id="manualGainInput" type="number" min="1" max="256" step="0.1" value="1.0" style="width:92px;">
+                        </div>
+                    </div>
+                    <p class="modal-status-row" style="margin:6px 0 0;">手动曝光模式下，对焦区的“联动自动曝光”不会生效。</p>
+                </div>
+
+                <div id="exposureModalMsg" class="modal-msg"></div>
+            </div>
+            <div class="modal-footer">
+                <button id="btnResetExposure" class="btn">恢复默认</button>
+                <button id="btnCancelExposureModal" class="btn">取消</button>
+                <button id="btnApplyExposureConfig" class="btn btn-primary">应用曝光配置</button>
+            </div>
         </div>
     </div>
 

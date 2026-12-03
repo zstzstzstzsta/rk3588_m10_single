@@ -9,6 +9,7 @@
 #include "stream_video_out.h"
 #include "three_point_apex_af.hpp"
 
+#include <rk_aiq_user_api2_ae.h>
 #include <rk_aiq_user_api2_sysctl.h>
 #include <im2d.h>
 #include <rga.h>
@@ -66,6 +67,11 @@ VI_buffer_t *drainLatestV4l2Buf(VI_stream_context_t *vi) {
 }
 
 } // namespace
+
+struct SingleCamPipelineManager::ExposureIqBaseline {
+    Uapi_ExpSwAttrV2_t attr{};
+    bool valid{false};
+};
 
 struct SingleCamPipelineManager::JpegHwState {
     media::RockitJpegVenc venc;
@@ -237,6 +243,27 @@ bool SingleCamPipelineManager::start() {
         return false;
     }
 
+    // Cache the untouched IQ exposure baseline and probe the real sensor limits
+    // right after AE starts, then apply the persisted exposure configuration.
+    {
+        std::lock_guard<std::mutex> lock(exposure_mutex_);
+        iq_baseline_ = std::make_unique<ExposureIqBaseline>();
+        if (rk_aiq_user_api2_ae_getExpSwAttr(aiq_ctx_, &iq_baseline_->attr) == XCAM_RETURN_NO_ERROR) {
+            iq_baseline_->valid = true;
+        } else {
+            Log::get("Exposure")->warn("Failed to read the IQ default ExpSwAttr, restore-defaults will re-apply software defaults");
+            iq_baseline_.reset();
+        }
+        queryExposureHwLimitsLocked();
+        const ExposureConfig boot_cfg = getServerConfig().exposure;
+        if (boot_cfg.mode == "manual" || boot_cfg.ae_range_custom) {
+            std::string err;
+            if (!applyExposureConfigLocked(boot_cfg, err)) {
+                Log::get("Exposure")->warn("Failed to apply persisted exposure config at boot: {}", err);
+            }
+        }
+    }
+
     // V4L2 4000x3000 NV12 stream
     VI_stream_context_t *vi = VI_stream_init(
         cfg.camera_device.c_str(), cfg.camera_width, cfg.camera_height, V4L2_PIX_FMT_NV12, true);
@@ -346,6 +373,14 @@ void SingleCamPipelineManager::stop() {
         rk_aiq_uapi2_sysctl_stop(aiq_ctx_, false);
         rk_aiq_uapi2_sysctl_deinit(aiq_ctx_);
         aiq_ctx_ = nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(exposure_mutex_);
+        iq_baseline_.reset();
+        hw_limits_ = ExposureHwLimits{};
+        iq_isp_dgain_min_ = kExposureUnityIspDgain;
+        iq_isp_dgain_max_ = kExposureUnityIspDgain;
     }
 }
 
@@ -971,6 +1006,230 @@ void SingleCamPipelineManager::persistFocusAndZoomState(float zoom_mag, int focu
     }
     if (!srv_snap.config_file_path.empty()) {
         M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+    }
+}
+
+ExposureConfig SingleCamPipelineManager::getExposureConfig() const {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    return srv_cfg_.exposure;
+}
+
+bool SingleCamPipelineManager::setExposureConfig(const ExposureConfig &cfg, std::string &err_msg) {
+    std::lock_guard<std::mutex> lock(exposure_mutex_);
+    return applyExposureConfigLocked(cfg, err_msg);
+}
+
+bool SingleCamPipelineManager::resetExposureConfig(std::string &err_msg) {
+    std::lock_guard<std::mutex> lock(exposure_mutex_);
+    return resetExposureConfigLocked(err_msg);
+}
+
+ExposureHwLimits SingleCamPipelineManager::getExposureHwLimits() const {
+    std::lock_guard<std::mutex> lock(exposure_mutex_);
+    if (!hw_limits_.from_hardware && isExposureRangeDefaultLocked()) {
+        queryExposureHwLimitsLocked();
+    }
+    return hw_limits_;
+}
+
+ExposureLiveStatus SingleCamPipelineManager::getExposureLiveStatus() const {
+    ExposureLiveStatus live;
+    std::lock_guard<std::mutex> lock(exposure_mutex_);
+    if (!aiq_ctx_) {
+        return live;
+    }
+    Uapi_ExpQueryInfo_t info{};
+    if (rk_aiq_user_api2_ae_queryExpResInfo(aiq_ctx_, &info) != XCAM_RETURN_NO_ERROR) {
+        return live;
+    }
+    const RkAiqExpRealParam_t &p = info.LinAeInfo.LinearExp;
+    live.valid = p.integration_time > 0.0f;
+    live.exp_time_ms = p.integration_time * 1000.0f;
+    live.analog_gain = (p.analog_gain > 0.0f) ? p.analog_gain : 1.0f;
+    live.digital_gain = (p.digital_gain > 0.0f) ? p.digital_gain : 1.0f;
+    live.isp_dgain = (p.isp_dgain > 0.0f) ? p.isp_dgain : 1.0f;
+    live.total_gain = live.analog_gain * live.digital_gain * live.isp_dgain;
+    live.mean_luma = info.LinAeInfo.MeanLuma;
+    live.fps = info.Fps;
+    live.converged = info.IsConverged;
+
+    // Only refresh the hardware limits while the operator still uses the IQ
+    // default range, otherwise LinAeRange already reports the narrowed values.
+    if (!hw_limits_.from_hardware && isExposureRangeDefaultLocked()) {
+        queryExposureHwLimitsLocked();
+    }
+    return live;
+}
+
+bool SingleCamPipelineManager::isExposureRangeDefaultLocked() const {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    return srv_cfg_.exposure.mode == "auto" && !srv_cfg_.exposure.ae_range_custom;
+}
+
+bool SingleCamPipelineManager::queryExposureHwLimitsLocked() const {
+    if (!aiq_ctx_) {
+        return false;
+    }
+    Uapi_ExpQueryInfo_t info{};
+    if (rk_aiq_user_api2_ae_queryExpResInfo(aiq_ctx_, &info) != XCAM_RETURN_NO_ERROR) {
+        return false;
+    }
+    const Aec_LinAeRange_t &range = info.LinAeInfo.LinAeRange;
+    if (!(range.stExpTimeRange.Max > 0.0f) || !(range.stGainRange.Max > 0.0f)) {
+        // AE has not produced a frame yet; caller retries lazily later.
+        return false;
+    }
+
+    hw_limits_.min_time_ms = std::max(kExposureMinTimeMs, range.stExpTimeRange.Min * 1000.0f);
+    hw_limits_.max_time_ms = std::min(kExposureMaxTimeMs, range.stExpTimeRange.Max * 1000.0f);
+    if (hw_limits_.max_time_ms < hw_limits_.min_time_ms) {
+        hw_limits_.max_time_ms = hw_limits_.min_time_ms;
+    }
+    hw_limits_.min_gain = std::max(kExposureMinGain, range.stGainRange.Min);
+    hw_limits_.max_gain = std::max(hw_limits_.min_gain, range.stGainRange.Max);
+    hw_limits_.from_hardware = true;
+
+    const Aec_AeRange_t &isp = range.stIspDGainRange;
+    if (isp.Min > 0.0f && isp.Max >= isp.Min) {
+        iq_isp_dgain_min_ = isp.Min;
+        iq_isp_dgain_max_ = isp.Max;
+    }
+    Log::get("Exposure")->info("AE hardware limits: time=[{:.2f}, {:.2f}]ms gain=[{:.2f}, {:.2f}]x isp_dgain=[{:.2f}, {:.2f}]",
+                               hw_limits_.min_time_ms, hw_limits_.max_time_ms,
+                               hw_limits_.min_gain, hw_limits_.max_gain,
+                               iq_isp_dgain_min_, iq_isp_dgain_max_);
+    return true;
+}
+
+bool SingleCamPipelineManager::applyExposureConfigLocked(const ExposureConfig &cfg, std::string &err_msg) {
+    if (!aiq_ctx_) {
+        err_msg = "camera pipeline is not running";
+        return false;
+    }
+    if (!hw_limits_.from_hardware && isExposureRangeDefaultLocked()) {
+        queryExposureHwLimitsLocked();
+    }
+
+    const M10ServerConfig cur = getServerConfig();
+    const int fps = (cur.rtsp_fps > 0) ? cur.rtsp_fps : 30;
+    if (!validateExposureConfig(cfg, hw_limits_, fps, err_msg)) {
+        return false;
+    }
+
+    // Read-Modify-Write: the IQ attributes (GridWeights, RawStatsMode, AE
+    // speed, delays, iris ...) must survive untouched.
+    Uapi_ExpSwAttrV2_t attr{};
+    XCamReturn ret = rk_aiq_user_api2_ae_getExpSwAttr(aiq_ctx_, &attr);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        err_msg = "rk_aiq_user_api2_ae_getExpSwAttr failed";
+        return false;
+    }
+    attr.sync.sync_mode = RK_AIQ_UAPI_MODE_SYNC;
+    attr.Enable = 1;
+
+    // Fixed frame rate: AE may never extend the exposure beyond one frame
+    // period, otherwise the RTSP output would have to drop frames.
+    attr.stAuto.stFrmRate.isFpsFix = true;
+    if (!(attr.stAuto.stFrmRate.FpsValue > 0.0f)) {
+        attr.stAuto.stFrmRate.FpsValue = static_cast<float>(fps);
+    }
+
+    if (cfg.mode == "auto") {
+        attr.AecOpType = RK_AIQ_OP_MODE_AUTO;
+        if (cfg.ae_range_custom) {
+            attr.stAdvanced.SetAeRangeEn = true;
+            Aec_LinAeRange_t &range = attr.stAdvanced.SetLinAeRange;
+            range.stExpTimeRange.Min = cfg.ae_min_time_ms / 1000.0f;
+            range.stExpTimeRange.Max = cfg.ae_max_time_ms / 1000.0f;
+            range.stGainRange.Min = cfg.ae_min_gain;
+            range.stGainRange.Max = cfg.ae_max_gain;
+            if (!(range.stIspDGainRange.Min > 0.0f) ||
+                range.stIspDGainRange.Max < range.stIspDGainRange.Min) {
+                range.stIspDGainRange.Min = iq_isp_dgain_min_;
+                range.stIspDGainRange.Max = iq_isp_dgain_max_;
+            }
+            if (iq_baseline_ && iq_baseline_->valid) {
+                range.stPIrisRange = iq_baseline_->attr.stAdvanced.SetLinAeRange.stPIrisRange;
+            }
+            if (cfg.ae_max_time_ms < kExposureAntiFlickerTimeMs) {
+                // 50 Hz anti-flicker would snap the shutter back to 10 ms
+                // multiples and defeat the short-shutter upper bound.
+                attr.stAuto.stAntiFlicker.enable = false;
+            } else if (iq_baseline_ && iq_baseline_->valid) {
+                attr.stAuto.stAntiFlicker = iq_baseline_->attr.stAuto.stAntiFlicker;
+            }
+        } else {
+            attr.stAdvanced.SetAeRangeEn = false;
+            if (iq_baseline_ && iq_baseline_->valid) {
+                attr.stAuto.stAntiFlicker = iq_baseline_->attr.stAuto.stAntiFlicker;
+                attr.stAdvanced.SetLinAeRange = iq_baseline_->attr.stAdvanced.SetLinAeRange;
+            }
+        }
+    } else {
+        attr.AecOpType = RK_AIQ_OP_MODE_MANUAL;
+        attr.stManual.LinearAE.ManualTimeEn = true;
+        attr.stManual.LinearAE.TimeValue = cfg.manual_time_ms / 1000.0f;
+        attr.stManual.LinearAE.ManualGainEn = true;
+        attr.stManual.LinearAE.GainValue = cfg.manual_gain;
+        attr.stManual.LinearAE.ManualIspDgainEn = true;
+        attr.stManual.LinearAE.IspDGainValue = kExposureUnityIspDgain;
+    }
+
+    ret = rk_aiq_user_api2_ae_setExpSwAttr(aiq_ctx_, attr);
+    if (ret != XCAM_RETURN_NO_ERROR) {
+        err_msg = "rk_aiq_user_api2_ae_setExpSwAttr failed";
+        Log::get("Exposure")->warn("setExpSwAttr failed (ret={}) for mode={} range_custom={}",
+                                   static_cast<int>(ret), cfg.mode, cfg.ae_range_custom);
+        return false;
+    }
+
+    persistExposureConfigLocked(cfg);
+    Log::get("Exposure")->info("Exposure applied: mode={} range_custom={} ae_time=[{:.2f}, {:.2f}]ms ae_gain=[{:.2f}, {:.2f}]x manual={:.2f}ms/{:.2f}x anti_flicker={}",
+                               cfg.mode, cfg.ae_range_custom, cfg.ae_min_time_ms, cfg.ae_max_time_ms,
+                               cfg.ae_min_gain, cfg.ae_max_gain, cfg.manual_time_ms, cfg.manual_gain,
+                               attr.stAuto.stAntiFlicker.enable ? "on" : "off");
+    return true;
+}
+
+bool SingleCamPipelineManager::resetExposureConfigLocked(std::string &err_msg) {
+    if (!aiq_ctx_) {
+        err_msg = "camera pipeline is not running";
+        return false;
+    }
+
+    if (iq_baseline_ && iq_baseline_->valid) {
+        Uapi_ExpSwAttrV2_t attr = iq_baseline_->attr;
+        attr.sync.sync_mode = RK_AIQ_UAPI_MODE_SYNC;
+        attr.Enable = 1;
+        if (rk_aiq_user_api2_ae_setExpSwAttr(aiq_ctx_, attr) != XCAM_RETURN_NO_ERROR) {
+            err_msg = "rk_aiq_user_api2_ae_setExpSwAttr failed";
+            return false;
+        }
+        persistExposureConfigLocked(ExposureConfig{});
+    } else {
+        if (!applyExposureConfigLocked(ExposureConfig{}, err_msg)) {
+            return false;
+        }
+    }
+    Log::get("Exposure")->info("Exposure configuration restored to IQ defaults");
+    return true;
+}
+
+void SingleCamPipelineManager::persistExposureConfigLocked(const ExposureConfig &cfg) {
+    M10ServerConfig srv_snap;
+    HillClimbingConfig af_snap;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_.exposure = cfg;
+        srv_snap = srv_cfg_;
+        af_snap = af_cfg_;
+    }
+    if (srv_snap.config_file_path.empty()) {
+        return;
+    }
+    if (!M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap)) {
+        Log::get("Exposure")->warn("Exposure applied in memory, but failed to save {}",
+                                   srv_snap.config_file_path);
     }
 }
 

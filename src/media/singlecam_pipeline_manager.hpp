@@ -107,6 +107,13 @@ public:
     bool isParfocalTrackEnabled() const { return parfocal_track_enabled_.load(); }
     void persistFocusAndZoomState(float zoom_mag, int focus_step);
 
+    // AE / manual exposure control (RKAIQ ExpSwAttr, fixed frame rate)
+    ExposureConfig getExposureConfig() const;
+    bool setExposureConfig(const ExposureConfig &cfg, std::string &err_msg);
+    bool resetExposureConfig(std::string &err_msg);
+    ExposureHwLimits getExposureHwLimits() const;
+    ExposureLiveStatus getExposureLiveStatus() const;
+
     uint64_t getFrameCount() const { return frame_count_.load(); }
     double getCaptureFps() const { return capture_fps_.load(); }
 
@@ -117,6 +124,12 @@ private:
     void runHomeSequence(bool restore_saved);
     void spawnAfThreadLocked(bool force_global, bool post_zoom_fast);
     void runAfTask(bool force_global, bool post_zoom_fast);
+
+    bool applyExposureConfigLocked(const ExposureConfig &cfg, std::string &err_msg);
+    bool resetExposureConfigLocked(std::string &err_msg);
+    bool queryExposureHwLimitsLocked() const;
+    void persistExposureConfigLocked(const ExposureConfig &cfg);
+    bool isExposureRangeDefaultLocked() const;
 
     bool initPersistentJpegEncoder();
     void deinitPersistentJpegEncoder();
@@ -143,6 +156,18 @@ private:
 
     struct rk_aiq_sys_ctx_s *aiq_ctx_{nullptr};
     void *vi_ctx_{nullptr};
+
+    // Exposure control state. All AIQ AE attribute writes are serialized by
+    // exposure_mutex_; the IQ baseline is the untouched ExpSwAttr captured right
+    // after sysctl_start() and is used by "restore defaults".
+    mutable std::mutex exposure_mutex_;
+    mutable ExposureHwLimits hw_limits_{};
+    mutable float iq_isp_dgain_min_{kExposureUnityIspDgain};
+    mutable float iq_isp_dgain_max_{kExposureUnityIspDgain};
+#ifdef M10_SINGLE_HAVE_HW_MEDIA
+    struct ExposureIqBaseline;
+    std::unique_ptr<ExposureIqBaseline> iq_baseline_;
+#endif
 
     std::thread capture_thread_;
     std::thread jpeg_thread_;

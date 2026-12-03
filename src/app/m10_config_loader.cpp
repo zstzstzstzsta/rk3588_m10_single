@@ -371,6 +371,32 @@ bool M10ConfigLoader::loadFromFile(const std::string &ini_path,
     server_cfg.isp_timeout_ms = std::clamp(iniparser_getint(ini, "isp:timeout_ms", 400), 50, 5000);
     server_cfg.isp_fallback_cpu = (iniparser_getboolean(ini, "isp:fallback_cpu", 0) != 0);
 
+    // [exposure] (missing section keeps the safe defaults for old config files)
+    {
+        ExposureConfig &exp = server_cfg.exposure;
+        const char *mode = iniparser_getstring(ini, "exposure:mode", exp.mode.c_str());
+        exp.mode = mode ? toLowerCopy(trimCopy(mode)) : "auto";
+        exp.ae_range_custom = (iniparser_getboolean(ini, "exposure:ae_range_custom", exp.ae_range_custom ? 1 : 0) != 0);
+        exp.ae_min_time_ms = static_cast<float>(
+            iniparser_getdouble(ini, "exposure:ae_min_time_ms", exp.ae_min_time_ms));
+        exp.ae_max_time_ms = static_cast<float>(
+            iniparser_getdouble(ini, "exposure:ae_max_time_ms", exp.ae_max_time_ms));
+        exp.ae_min_gain = static_cast<float>(
+            iniparser_getdouble(ini, "exposure:ae_min_gain", exp.ae_min_gain));
+        exp.ae_max_gain = static_cast<float>(
+            iniparser_getdouble(ini, "exposure:ae_max_gain", exp.ae_max_gain));
+        exp.manual_time_ms = static_cast<float>(
+            iniparser_getdouble(ini, "exposure:manual_time_ms", exp.manual_time_ms));
+        exp.manual_gain = static_cast<float>(
+            iniparser_getdouble(ini, "exposure:manual_gain", exp.manual_gain));
+        if (!isExposureModeValid(exp.mode)) {
+            std::cerr << "[M10ConfigLoader] Warning: invalid exposure mode '" << exp.mode
+                      << "', falling back to auto\n";
+            exp.mode = "auto";
+        }
+        normalizeExposureConfig(exp, server_cfg.rtsp_fps);
+    }
+
     iniparser_freedict(ini);
     return true;
 }
@@ -481,7 +507,17 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
         << "[isp]\n"
         << "socket = " << server_cfg.isp_socket << "\n"
         << "timeout_ms = " << server_cfg.isp_timeout_ms << "\n"
-        << "fallback_cpu = " << (server_cfg.isp_fallback_cpu ? "true" : "false") << "\n";
+        << "fallback_cpu = " << (server_cfg.isp_fallback_cpu ? "true" : "false") << "\n\n"
+
+        << "[exposure]\n"
+        << "mode = " << server_cfg.exposure.mode << "\n"
+        << "ae_range_custom = " << (server_cfg.exposure.ae_range_custom ? "true" : "false") << "\n"
+        << "ae_min_time_ms = " << fmtFloat(server_cfg.exposure.ae_min_time_ms, 2) << "\n"
+        << "ae_max_time_ms = " << fmtFloat(server_cfg.exposure.ae_max_time_ms, 2) << "\n"
+        << "ae_min_gain = " << fmtFloat(server_cfg.exposure.ae_min_gain, 2) << "\n"
+        << "ae_max_gain = " << fmtFloat(server_cfg.exposure.ae_max_gain, 2) << "\n"
+        << "manual_time_ms = " << fmtFloat(server_cfg.exposure.manual_time_ms, 2) << "\n"
+        << "manual_gain = " << fmtFloat(server_cfg.exposure.manual_gain, 2) << "\n";
 
     if (!atomicWriteFileWithFsync(ini_path, ofs.str())) {
         std::cerr << "[M10ConfigLoader] Failed to write & fsync INI: " << ini_path << "\n";

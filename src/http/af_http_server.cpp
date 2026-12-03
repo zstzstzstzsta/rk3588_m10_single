@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace rkdv {
 namespace af {
@@ -567,6 +569,8 @@ void AfHttpServer::registerRoutes() {
         const int zoom_step = motor_ ? motor_->readZoomPosition() : -399;
         const int focus_step = motor_ ? motor_->getCurrentStep() : kDefaultHomeFocusStep;
         const bool pos_valid = motor_ ? motor_->isPositionValid() : false;
+        const ExposureLiveStatus exp_live = pipeline_ ? pipeline_->getExposureLiveStatus()
+                                                      : ExposureLiveStatus{};
 
         nlohmann::json j = {
             {"ok", true},
@@ -607,6 +611,9 @@ void AfHttpServer::registerRoutes() {
             {"rtsp_bitrate_kbps", cfg_snap.rtsp_bitrate_kbps},
             {"rtsp_fps", cfg_snap.rtsp_fps},
             {"rtsp_gop", cfg_snap.rtsp_gop},
+            {"exp_mode", cfg_snap.exposure.mode},
+            {"exp_time_ms", exp_live.valid ? exp_live.exp_time_ms : 0.0f},
+            {"exp_gain", exp_live.valid ? exp_live.total_gain : 1.0f},
             {"capture_fps", pipeline_ ? pipeline_->getCaptureFps() : 0.0}
         };
         return HttpResponse::json(j);
@@ -823,6 +830,179 @@ void AfHttpServer::registerRoutes() {
             M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
         }
         return HttpResponse::json({{"ok", true}, {"roi_ae_sync", srv_snap.roi_ae_sync}});
+    });
+
+    // ---- Exposure control (AE range / manual exposure, fixed frame rate) ----
+    auto buildExposureState = [this]() {
+        ExposureConfig cfg;
+        ExposureHwLimits limits;
+        ExposureLiveStatus live;
+        bool roi_ae_sync = false;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            cfg = srv_cfg_.exposure;
+            roi_ae_sync = srv_cfg_.roi_ae_sync;
+        }
+        if (pipeline_) {
+            cfg = pipeline_->getExposureConfig();
+            limits = pipeline_->getExposureHwLimits();
+            live = pipeline_->getExposureLiveStatus();
+            roi_ae_sync = pipeline_->isRoiAeSyncEnabled();
+        }
+        return nlohmann::json{
+            {"ok", true},
+            {"mode", cfg.mode},
+            {"ae_range_custom", cfg.ae_range_custom},
+            {"ae_min_time_ms", cfg.ae_min_time_ms},
+            {"ae_max_time_ms", cfg.ae_max_time_ms},
+            {"ae_min_gain", cfg.ae_min_gain},
+            {"ae_max_gain", cfg.ae_max_gain},
+            {"manual_time_ms", cfg.manual_time_ms},
+            {"manual_gain", cfg.manual_gain},
+            {"roi_ae_sync", roi_ae_sync},
+            {"hw_limits", {
+                {"min_time_ms", limits.min_time_ms},
+                {"max_time_ms", limits.max_time_ms},
+                {"min_gain", limits.min_gain},
+                {"max_gain", limits.max_gain},
+                {"from_hardware", limits.from_hardware}
+            }},
+            {"live", {
+                {"valid", live.valid},
+                {"exp_time_ms", live.exp_time_ms},
+                {"analog_gain", live.analog_gain},
+                {"digital_gain", live.digital_gain},
+                {"isp_dgain", live.isp_dgain},
+                {"total_gain", live.total_gain},
+                {"mean_luma", live.mean_luma},
+                {"fps", live.fps},
+                {"converged", live.converged}
+            }}
+        };
+    };
+
+    router_.addRoute("GET", "/api/exposure/config", [buildExposureState](const HttpRequest &) {
+        return HttpResponse::json(buildExposureState());
+    });
+
+    router_.addRoute("POST", "/api/exposure/config", [this, buildExposureState](const HttpRequest &req) {
+        const nlohmann::json body = req.parseJsonBody();
+
+        if (body.contains("reset")) {
+            if (!body["reset"].is_boolean()) {
+                return HttpResponse::error(400, "Invalid 'reset' flag", "400 Bad Request");
+            }
+            if (body["reset"].get<bool>()) {
+                std::string err;
+                if (pipeline_) {
+                    if (!pipeline_->resetExposureConfig(err)) {
+                        return HttpResponse::error(500,
+                                                   err.empty() ? "Failed to restore default exposure" : err,
+                                                   "500 Internal Server Error");
+                    }
+                    std::lock_guard<std::mutex> lock(cfg_mutex_);
+                    srv_cfg_ = pipeline_->getServerConfig();
+                } else {
+                    M10ServerConfig srv_snap;
+                    HillClimbingConfig af_snap;
+                    {
+                        std::lock_guard<std::mutex> lock(cfg_mutex_);
+                        srv_cfg_.exposure = ExposureConfig{};
+                        srv_snap = srv_cfg_;
+                        af_snap = af_cfg_;
+                    }
+                    if (!srv_snap.config_file_path.empty()) {
+                        M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+                    }
+                }
+                return HttpResponse::json(buildExposureState());
+            }
+        }
+
+        ExposureConfig cfg;
+        ExposureHwLimits limits;
+        int fps = 30;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            cfg = srv_cfg_.exposure;
+            fps = srv_cfg_.rtsp_fps;
+        }
+        if (pipeline_) {
+            cfg = pipeline_->getExposureConfig();
+            limits = pipeline_->getExposureHwLimits();
+            fps = pipeline_->getServerConfig().rtsp_fps;
+        }
+
+        if (body.contains("mode")) {
+            if (!body["mode"].is_string()) {
+                return HttpResponse::error(400, "Invalid 'mode'", "400 Bad Request");
+            }
+            std::string mode = trimCopy(body["mode"].get<std::string>());
+            for (char &c : mode) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (!isExposureModeValid(mode)) {
+                return HttpResponse::error(400, "mode must be 'auto' or 'manual'", "400 Bad Request");
+            }
+            cfg.mode = mode;
+        }
+        if (body.contains("ae_range_custom")) {
+            if (!body["ae_range_custom"].is_boolean()) {
+                return HttpResponse::error(400, "Invalid 'ae_range_custom'", "400 Bad Request");
+            }
+            cfg.ae_range_custom = body["ae_range_custom"].get<bool>();
+        }
+
+        auto readFloatField = [&body](const char *key, float &dst) -> bool {
+            if (!body.contains(key)) return true;
+            const nlohmann::json &v = body[key];
+            if (!v.is_number()) return false;
+            const double d = v.get<double>();
+            if (!std::isfinite(d)) return false;
+            dst = static_cast<float>(d);
+            return true;
+        };
+        const std::pair<const char *, float *> fields[] = {
+            {"ae_min_time_ms", &cfg.ae_min_time_ms},
+            {"ae_max_time_ms", &cfg.ae_max_time_ms},
+            {"ae_min_gain", &cfg.ae_min_gain},
+            {"ae_max_gain", &cfg.ae_max_gain},
+            {"manual_time_ms", &cfg.manual_time_ms},
+            {"manual_gain", &cfg.manual_gain},
+        };
+        for (const auto &f : fields) {
+            if (!readFloatField(f.first, *f.second)) {
+                return HttpResponse::error(400, std::string("Invalid '") + f.first + "'", "400 Bad Request");
+            }
+        }
+
+        std::string err;
+        if (!validateExposureConfig(cfg, limits, fps, err)) {
+            return HttpResponse::error(400, err, "400 Bad Request");
+        }
+
+        if (pipeline_) {
+            if (!pipeline_->setExposureConfig(cfg, err)) {
+                return HttpResponse::error(500,
+                                           err.empty() ? "Failed to apply exposure configuration" : err,
+                                           "500 Internal Server Error");
+            }
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            srv_cfg_ = pipeline_->getServerConfig();
+        } else {
+            M10ServerConfig srv_snap;
+            HillClimbingConfig af_snap;
+            {
+                std::lock_guard<std::mutex> lock(cfg_mutex_);
+                srv_cfg_.exposure = cfg;
+                srv_snap = srv_cfg_;
+                af_snap = af_cfg_;
+            }
+            if (!srv_snap.config_file_path.empty()) {
+                M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+            }
+        }
+        return HttpResponse::json(buildExposureState());
     });
 
     router_.addRoute("GET", "/api/af/ranges", [this](const HttpRequest &) {

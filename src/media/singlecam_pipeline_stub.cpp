@@ -233,5 +233,88 @@ void SingleCamPipelineManager::persistFocusAndZoomState(float zoom_mag, int focu
     }
 }
 
+ExposureConfig SingleCamPipelineManager::getExposureConfig() const {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    return srv_cfg_.exposure;
+}
+
+bool SingleCamPipelineManager::setExposureConfig(const ExposureConfig &cfg, std::string &err_msg) {
+    std::lock_guard<std::mutex> lock(exposure_mutex_);
+    return applyExposureConfigLocked(cfg, err_msg);
+}
+
+bool SingleCamPipelineManager::resetExposureConfig(std::string &err_msg) {
+    std::lock_guard<std::mutex> lock(exposure_mutex_);
+    return resetExposureConfigLocked(err_msg);
+}
+
+ExposureHwLimits SingleCamPipelineManager::getExposureHwLimits() const {
+    std::lock_guard<std::mutex> lock(exposure_mutex_);
+    return hw_limits_;
+}
+
+ExposureLiveStatus SingleCamPipelineManager::getExposureLiveStatus() const {
+    ExposureLiveStatus live;
+    std::lock_guard<std::mutex> lock(exposure_mutex_);
+    const M10ServerConfig cfg = getServerConfig();
+    live.valid = true;
+    live.fps = static_cast<float>((cfg.rtsp_fps > 0) ? cfg.rtsp_fps : 30);
+    if (cfg.exposure.mode == "manual") {
+        live.exp_time_ms = cfg.exposure.manual_time_ms;
+        live.analog_gain = cfg.exposure.manual_gain;
+    } else {
+        live.exp_time_ms = cfg.exposure.ae_max_time_ms;
+        live.analog_gain = cfg.exposure.ae_min_gain;
+    }
+    live.digital_gain = 1.0f;
+    live.isp_dgain = kExposureUnityIspDgain;
+    live.total_gain = live.analog_gain * live.digital_gain * live.isp_dgain;
+    live.mean_luma = 60.0f;
+    live.converged = true;
+    return live;
+}
+
+bool SingleCamPipelineManager::applyExposureConfigLocked(const ExposureConfig &cfg, std::string &err_msg) {
+    const M10ServerConfig cur = getServerConfig();
+    const int fps = (cur.rtsp_fps > 0) ? cur.rtsp_fps : 30;
+    if (!validateExposureConfig(cfg, hw_limits_, fps, err_msg)) {
+        return false;
+    }
+    M10ServerConfig srv_snap;
+    HillClimbingConfig af_snap;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_.exposure = cfg;
+        srv_snap = srv_cfg_;
+        af_snap = af_cfg_;
+    }
+    if (!srv_snap.config_file_path.empty()) {
+        M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+    }
+    return true;
+}
+
+bool SingleCamPipelineManager::resetExposureConfigLocked(std::string &err_msg) {
+    return applyExposureConfigLocked(ExposureConfig{}, err_msg);
+}
+
+bool SingleCamPipelineManager::queryExposureHwLimitsLocked() const {
+    return false;
+}
+
+void SingleCamPipelineManager::persistExposureConfigLocked(const ExposureConfig &cfg) {
+    M10ServerConfig srv_snap;
+    HillClimbingConfig af_snap;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        srv_cfg_.exposure = cfg;
+        srv_snap = srv_cfg_;
+        af_snap = af_cfg_;
+    }
+    if (!srv_snap.config_file_path.empty()) {
+        M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
+    }
+}
+
 } // namespace af
 } // namespace rkdv

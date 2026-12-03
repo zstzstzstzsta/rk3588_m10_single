@@ -2,6 +2,7 @@
 
 #include "af_types.hpp"
 #include "af_eval_source.hpp"
+#include "m10_exposure_types.hpp"
 #include <string>
 
 namespace rkdv {
@@ -78,6 +79,9 @@ struct M10ServerConfig {
     int zoom_psum_max{kDefaultZoomPsumMax};
     float motor_beat_period_sec{kDefaultMotorBeatPeriodSec};
     bool enable_dynamic_beat_period{false};
+
+    // Exposure control [exposure]
+    ExposureConfig exposure;
 };
 
 class M10ConfigLoader {

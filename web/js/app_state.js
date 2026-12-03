@@ -15,16 +15,19 @@
         frameW: 4000,
         frameH: 3000,
         showGrid: false,
-        isStreamPaused: false
+        isStreamPaused: false,
+        expMode: 'auto',
+        expTimeMs: 0.0,
+        expGain: 1.0
     };
 
     const elements = {};
     const ids = [
         'badgeHome', 'badgeAf', 'badgeCaf', 'roiSyncStatus',
-        'btnOpenRtspModal', 'btnOpenNetModal',
+        'btnOpenRtspModal', 'btnOpenNetModal', 'btnOpenExposureModal',
         'roiCoordsDisplay', 'btnToggleGrid', 'btnSnapshot', 'btnSnapshotFull',
         'viewerTitle', 'liveStream', 'roiCanvas', 'valFrameSize', 'valZoom', 'valFocusStep',
-        'valFv', 'valRtspUrl', 'zoomSlider', 'zoomSliderVal',
+        'valFv', 'valExposure', 'valRtspUrl', 'zoomSlider', 'zoomSliderVal',
         'chkParfocalTrack', 'chkCaf', 'backlashInput', 'btnApplyBacklash',
         'btnTriggerAf', 'btnAbortAf', 'btnHome', 'absFocusLabel', 'absFocusInput', 'btnMoveFocusAbs',
         'roiSizeInput', 'valRoiSizeSidebar', 'btnApplyRoiSize', 'btnCenterRoi',
@@ -32,6 +35,12 @@
         'netConfigModal', 'btnCloseNetModal', 'btnCancelNetModal', 'btnApplyNetConfig',
         'netLinkInfo', 'netIpInput', 'netMaskInput', 'netGwInput', 'netDns1Input', 'netDns2Input', 'netModalMsg',
         'netRedirectOverlay', 'netRedirectMsg', 'netRedirectCountdown',
+        'exposureConfigModal', 'btnCloseExposureModal', 'btnCancelExposureModal',
+        'btnApplyExposureConfig', 'btnResetExposure', 'exposureLiveStatus', 'exposureModalMsg',
+        'exposureAutoPanel', 'exposureManualPanel', 'chkAeRangeCustom',
+        'aeMinTimeInput', 'aeMaxTimeInput', 'aeMinGainInput', 'aeMaxGainInput', 'aeShutterHint',
+        'manualTimeSlider', 'manualTimeInput', 'manualTimeVal', 'manualShutterHint',
+        'manualGainSlider', 'manualGainInput', 'manualGainVal',
         'rtspConfigModal', 'btnCloseRtspModal', 'btnCancelRtspModal', 'btnApplyRtspConfig',
         'rtspModalUrl', 'btnCopyRtspUrl', 'rtspModalStatus', 'rtspResolutionSelect',
         'rtspCodecSelect', 'rtspRcSelect', 'rtspBitrateInput', 'rtspFpsSelect',
