@@ -243,27 +243,6 @@ bool SingleCamPipelineManager::start() {
         return false;
     }
 
-    // Cache the untouched IQ exposure baseline and probe the real sensor limits
-    // right after AE starts, then apply the persisted exposure configuration.
-    {
-        std::lock_guard<std::mutex> lock(exposure_mutex_);
-        iq_baseline_ = std::make_unique<ExposureIqBaseline>();
-        if (rk_aiq_user_api2_ae_getExpSwAttr(aiq_ctx_, &iq_baseline_->attr) == XCAM_RETURN_NO_ERROR) {
-            iq_baseline_->valid = true;
-        } else {
-            Log::get("Exposure")->warn("Failed to read the IQ default ExpSwAttr, restore-defaults will re-apply software defaults");
-            iq_baseline_.reset();
-        }
-        queryExposureHwLimitsLocked();
-        const ExposureConfig boot_cfg = getServerConfig().exposure;
-        if (boot_cfg.mode == "manual" || boot_cfg.ae_range_custom) {
-            std::string err;
-            if (!applyExposureConfigLocked(boot_cfg, err)) {
-                Log::get("Exposure")->warn("Failed to apply persisted exposure config at boot: {}", err);
-            }
-        }
-    }
-
     // V4L2 4000x3000 NV12 stream
     VI_stream_context_t *vi = VI_stream_init(
         cfg.camera_device.c_str(), cfg.camera_width, cfg.camera_height, V4L2_PIX_FMT_NV12, true);
@@ -283,6 +262,29 @@ bool SingleCamPipelineManager::start() {
         return false;
     }
     vi_ctx_ = vi;
+
+    // Cache the untouched IQ exposure baseline and probe the real sensor limits
+    // only after V4L2 has started streaming: before that AE has no frame and
+    // would report an empty LinAeRange. The persisted exposure configuration is
+    // applied afterwards so a boot-time manual mode or custom range wins.
+    {
+        std::lock_guard<std::mutex> lock(exposure_mutex_);
+        iq_baseline_ = std::make_unique<ExposureIqBaseline>();
+        if (rk_aiq_user_api2_ae_getExpSwAttr(aiq_ctx_, &iq_baseline_->attr) == XCAM_RETURN_NO_ERROR) {
+            iq_baseline_->valid = true;
+        } else {
+            Log::get("Exposure")->warn("Failed to read the IQ default ExpSwAttr, restore-defaults will re-apply software defaults");
+            iq_baseline_.reset();
+        }
+        queryExposureHwLimitsLocked();
+        const ExposureConfig boot_cfg = getServerConfig().exposure;
+        if (boot_cfg.mode == "manual" || boot_cfg.ae_range_custom) {
+            std::string err;
+            if (!applyExposureConfigLocked(boot_cfg, err)) {
+                Log::get("Exposure")->warn("Failed to apply persisted exposure config at boot: {}", err);
+            }
+        }
+    }
 
     RkaiqAfAdapter::configureHardwareAfStats(aiq_ctx_,
                                             static_cast<uint16_t>(cfg.camera_width),
@@ -1070,34 +1072,45 @@ bool SingleCamPipelineManager::queryExposureHwLimitsLocked() const {
     if (!aiq_ctx_) {
         return false;
     }
+    const Aec_LinAeRange_t *range = nullptr;
+    bool from_probe = true;
     Uapi_ExpQueryInfo_t info{};
-    if (rk_aiq_user_api2_ae_queryExpResInfo(aiq_ctx_, &info) != XCAM_RETURN_NO_ERROR) {
-        return false;
+    if (rk_aiq_user_api2_ae_queryExpResInfo(aiq_ctx_, &info) == XCAM_RETURN_NO_ERROR) {
+        range = &info.LinAeInfo.LinAeRange;
     }
-    const Aec_LinAeRange_t &range = info.LinAeInfo.LinAeRange;
-    if (!(range.stExpTimeRange.Max > 0.0f) || !(range.stGainRange.Max > 0.0f)) {
-        // AE has not produced a frame yet; caller retries lazily later.
-        return false;
+    if (!range || !(range->stExpTimeRange.Max > 0.0f) || !(range->stGainRange.Max > 0.0f)) {
+        // AE has not produced a frame yet. Fall back to the result range carried
+        // by the IQ default ExpSwAttr so boot-time checks still get sane limits;
+        // from_hardware stays false so a later query can refresh them.
+        if (!iq_baseline_ || !iq_baseline_->valid) {
+            return false;
+        }
+        range = &iq_baseline_->attr.stAuto.LinAeRange;
+        from_probe = false;
+        if (!(range->stExpTimeRange.Max > 0.0f) || !(range->stGainRange.Max > 0.0f)) {
+            return false;
+        }
     }
 
-    hw_limits_.min_time_ms = std::max(kExposureMinTimeMs, range.stExpTimeRange.Min * 1000.0f);
-    hw_limits_.max_time_ms = std::min(kExposureMaxTimeMs, range.stExpTimeRange.Max * 1000.0f);
+    hw_limits_.min_time_ms = std::max(kExposureMinTimeMs, range->stExpTimeRange.Min * 1000.0f);
+    hw_limits_.max_time_ms = std::min(kExposureMaxTimeMs, range->stExpTimeRange.Max * 1000.0f);
     if (hw_limits_.max_time_ms < hw_limits_.min_time_ms) {
         hw_limits_.max_time_ms = hw_limits_.min_time_ms;
     }
-    hw_limits_.min_gain = std::max(kExposureMinGain, range.stGainRange.Min);
-    hw_limits_.max_gain = std::max(hw_limits_.min_gain, range.stGainRange.Max);
-    hw_limits_.from_hardware = true;
+    hw_limits_.min_gain = std::max(kExposureMinGain, range->stGainRange.Min);
+    hw_limits_.max_gain = std::max(hw_limits_.min_gain, range->stGainRange.Max);
+    hw_limits_.from_hardware = from_probe;
 
-    const Aec_AeRange_t &isp = range.stIspDGainRange;
+    const Aec_AeRange_t &isp = range->stIspDGainRange;
     if (isp.Min > 0.0f && isp.Max >= isp.Min) {
         iq_isp_dgain_min_ = isp.Min;
         iq_isp_dgain_max_ = isp.Max;
     }
-    Log::get("Exposure")->info("AE hardware limits: time=[{:.2f}, {:.2f}]ms gain=[{:.2f}, {:.2f}]x isp_dgain=[{:.2f}, {:.2f}]",
+    Log::get("Exposure")->info("AE hardware limits: time=[{:.2f}, {:.2f}]ms gain=[{:.2f}, {:.2f}]x isp_dgain=[{:.2f}, {:.2f}] (probed={})",
                                hw_limits_.min_time_ms, hw_limits_.max_time_ms,
                                hw_limits_.min_gain, hw_limits_.max_gain,
-                               iq_isp_dgain_min_, iq_isp_dgain_max_);
+                               iq_isp_dgain_min_, iq_isp_dgain_max_,
+                               hw_limits_.from_hardware ? "yes" : "fallback");
     return true;
 }
 

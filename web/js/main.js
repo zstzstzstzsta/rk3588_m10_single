@@ -463,18 +463,64 @@
     }
 
     function syncManualInputs(source) {
-        const ms = (source === 'slider') ? elements.manualTimeSlider.value : elements.manualTimeInput.value;
-        if (elements.manualTimeSlider) elements.manualTimeSlider.value = ms;
-        if (elements.manualTimeInput) elements.manualTimeInput.value = Number(ms).toFixed(2);
-        if (elements.manualTimeVal) elements.manualTimeVal.textContent = Number(ms).toFixed(2);
+        if (source === 'slider') {
+            const ms = elements.manualTimeSlider ? elements.manualTimeSlider.value : '';
+            if (elements.manualTimeInput) elements.manualTimeInput.value = Number(ms).toFixed(2);
+            if (elements.manualTimeVal) elements.manualTimeVal.textContent = Number(ms).toFixed(2);
+            updateExposureHints();
+            return;
+        }
+        // Typing path: never rewrite the field, otherwise "0." or a partially
+        // deleted value is instantly reformatted and the caret jumps.
+        const raw = elements.manualTimeInput ? String(elements.manualTimeInput.value).trim() : '';
+        if (raw !== '' && Number.isFinite(Number(raw))) {
+            if (elements.manualTimeSlider) elements.manualTimeSlider.value = raw;
+            if (elements.manualTimeVal) elements.manualTimeVal.textContent = Number(raw).toFixed(2);
+        }
+        updateExposureHints();
+    }
+
+    function commitManualTimeInput() {
+        if (!elements.manualTimeInput) return;
+        const raw = String(elements.manualTimeInput.value).trim();
+        if (raw === '' || !Number.isFinite(Number(raw))) return;
+        let v = Number(raw);
+        if (elements.manualTimeSlider) {
+            elements.manualTimeSlider.value = raw;
+            const clamped = Number(elements.manualTimeSlider.value);
+            if (Number.isFinite(clamped)) v = clamped;
+        }
+        elements.manualTimeInput.value = v.toFixed(2);
+        if (elements.manualTimeVal) elements.manualTimeVal.textContent = v.toFixed(2);
         updateExposureHints();
     }
 
     function syncManualGain(source) {
-        const g = (source === 'slider') ? elements.manualGainSlider.value : elements.manualGainInput.value;
-        if (elements.manualGainSlider) elements.manualGainSlider.value = g;
-        if (elements.manualGainInput) elements.manualGainInput.value = Number(g).toFixed(1);
-        if (elements.manualGainVal) elements.manualGainVal.textContent = Number(g).toFixed(1);
+        if (source === 'slider') {
+            const g = elements.manualGainSlider ? elements.manualGainSlider.value : '';
+            if (elements.manualGainInput) elements.manualGainInput.value = Number(g).toFixed(1);
+            if (elements.manualGainVal) elements.manualGainVal.textContent = Number(g).toFixed(1);
+            return;
+        }
+        const raw = elements.manualGainInput ? String(elements.manualGainInput.value).trim() : '';
+        if (raw !== '' && Number.isFinite(Number(raw))) {
+            if (elements.manualGainSlider) elements.manualGainSlider.value = raw;
+            if (elements.manualGainVal) elements.manualGainVal.textContent = Number(raw).toFixed(1);
+        }
+    }
+
+    function commitManualGainInput() {
+        if (!elements.manualGainInput) return;
+        const raw = String(elements.manualGainInput.value).trim();
+        if (raw === '' || !Number.isFinite(Number(raw))) return;
+        let v = Number(raw);
+        if (elements.manualGainSlider) {
+            elements.manualGainSlider.value = raw;
+            const clamped = Number(elements.manualGainSlider.value);
+            if (Number.isFinite(clamped)) v = clamped;
+        }
+        elements.manualGainInput.value = v.toFixed(1);
+        if (elements.manualGainVal) elements.manualGainVal.textContent = v.toFixed(1);
     }
 
     function applyExposureLimitsToInputs(limits) {
@@ -558,6 +604,9 @@
         setModalMsg(elements.exposureModalMsg, '正在读取曝光配置...', false);
         elements.exposureConfigModal.classList.remove('hidden');
         const ok = await refreshExposureState(true);
+        // The operator may have closed the dialog while the request was in
+        // flight; do not leave a polling timer behind in that case.
+        if (elements.exposureConfigModal.classList.contains('hidden')) return;
         if (!ok) {
             setModalMsg(elements.exposureModalMsg, '读取曝光配置失败', true);
         } else {
@@ -577,19 +626,29 @@
 
     function buildExposurePayload() {
         const mode = exposureModeValue();
+        const readNumber = (el, fallback) => {
+            if (!el) return fallback;
+            const raw = String(el.value).trim();
+            if (raw === '') return null;
+            const v = Number(raw);
+            return Number.isFinite(v) ? v : null;
+        };
         const payload = { mode };
         if (mode === 'auto') {
             payload.ae_range_custom = Boolean(elements.chkAeRangeCustom && elements.chkAeRangeCustom.checked);
-            payload.ae_min_time_ms = Number(elements.aeMinTimeInput ? elements.aeMinTimeInput.value : 0.10);
-            payload.ae_max_time_ms = Number(elements.aeMaxTimeInput ? elements.aeMaxTimeInput.value : 33.0);
-            payload.ae_min_gain = Number(elements.aeMinGainInput ? elements.aeMinGainInput.value : 1.0);
-            payload.ae_max_gain = Number(elements.aeMaxGainInput ? elements.aeMaxGainInput.value : 16.0);
+            payload.ae_min_time_ms = readNumber(elements.aeMinTimeInput, 0.10);
+            payload.ae_max_time_ms = readNumber(elements.aeMaxTimeInput, 33.0);
+            payload.ae_min_gain = readNumber(elements.aeMinGainInput, 1.0);
+            payload.ae_max_gain = readNumber(elements.aeMaxGainInput, 16.0);
         } else {
-            payload.manual_time_ms = Number(elements.manualTimeInput ? elements.manualTimeInput.value : 2.0);
-            payload.manual_gain = Number(elements.manualGainInput ? elements.manualGainInput.value : 1.0);
+            payload.manual_time_ms = readNumber(elements.manualTimeInput, 2.0);
+            payload.manual_gain = readNumber(elements.manualGainInput, 1.0);
         }
         for (const key of Object.keys(payload)) {
             if (typeof payload[key] === 'number' && !Number.isFinite(payload[key])) {
+                return null;
+            }
+            if (payload[key] === null) {
                 return null;
             }
         }
@@ -617,27 +676,43 @@
     }
     if (elements.manualTimeInput) {
         elements.manualTimeInput.addEventListener('input', () => syncManualInputs('input'));
+        elements.manualTimeInput.addEventListener('change', commitManualTimeInput);
+        elements.manualTimeInput.addEventListener('blur', commitManualTimeInput);
     }
     if (elements.manualGainSlider) {
         elements.manualGainSlider.addEventListener('input', () => syncManualGain('slider'));
     }
     if (elements.manualGainInput) {
         elements.manualGainInput.addEventListener('input', () => syncManualGain('input'));
+        elements.manualGainInput.addEventListener('change', commitManualGainInput);
+        elements.manualGainInput.addEventListener('blur', commitManualGainInput);
+    }
+
+    // Clamp quick-shutter presets to the range the hardware actually supports
+    // (e.g. 32.8 ms on IMX586 at 30 fps), otherwise "33ms" would be rejected.
+    function clampExposureTime(ms) {
+        const limits = exposureHwLimits || {};
+        const minT = Number(limits.min_time_ms) || 0.05;
+        const maxT = Math.max(minT, Math.min(33, Number(limits.max_time_ms) || 33));
+        const v = Number(ms);
+        const fallback = Math.min(Math.max(1.0, minT), maxT);
+        return Math.min(Math.max(Number.isFinite(v) ? v : fallback, minT), maxT);
     }
 
     function applyAutoQuickShutter(ms) {
-        const v = Math.max(Number(ms) || 0, Number(exposureHwLimits ? exposureHwLimits.min_time_ms : 0.05) || 0.05);
+        const clamped = clampExposureTime(ms);
         if (elements.chkAeRangeCustom) elements.chkAeRangeCustom.checked = true;
         updateAeInputsDisabled();
-        if (elements.aeMaxTimeInput) elements.aeMaxTimeInput.value = Number(ms).toFixed(2);
+        if (elements.aeMaxTimeInput) elements.aeMaxTimeInput.value = clamped.toFixed(2);
         if (elements.aeMinTimeInput) {
             const minTime = Number(elements.aeMinTimeInput.value);
-            if (!Number.isFinite(minTime) || minTime > Number(ms)) {
-                elements.aeMinTimeInput.value = Number(ms).toFixed(2);
+            if (!Number.isFinite(minTime) || minTime > clamped) {
+                elements.aeMinTimeInput.value = clamped.toFixed(2);
             }
         }
         updateExposureHints();
-        setModalMsg(elements.exposureModalMsg, `自动曝光上限已设为 ${Number(ms).toFixed(2)}ms (${formatShutter(ms)})`, false);
+        setModalMsg(elements.exposureModalMsg,
+            `自动曝光上限已设为 ${clamped.toFixed(2)}ms (${formatShutter(clamped)})`, false);
     }
 
     document.querySelectorAll('.btn-ae-quick').forEach((btn) => {
@@ -646,10 +721,11 @@
 
     document.querySelectorAll('.btn-me-quick').forEach((btn) => {
         btn.addEventListener('click', () => {
-            const ms = Number(btn.dataset.ms);
+            const ms = clampExposureTime(btn.dataset.ms);
             if (elements.manualTimeInput) elements.manualTimeInput.value = ms.toFixed(2);
             syncManualInputs('input');
-            setModalMsg(elements.exposureModalMsg, `手动曝光时间已设为 ${ms.toFixed(2)}ms (${formatShutter(ms)})`, false);
+            setModalMsg(elements.exposureModalMsg,
+                `手动曝光时间已设为 ${ms.toFixed(2)}ms (${formatShutter(ms)})`, false);
         });
     });
 
@@ -681,16 +757,24 @@
 
     if (elements.btnResetExposure) {
         elements.btnResetExposure.addEventListener('click', async () => {
+            if (elements.btnResetExposure.disabled) return;
+            elements.btnResetExposure.disabled = true;
             setModalMsg(elements.exposureModalMsg, '正在恢复默认曝光...', false);
-            const res = await postJson('/api/exposure/config', { reset: true });
-            if (!res.ok) {
-                setModalMsg(elements.exposureModalMsg, res.data.error || res.data.msg || `HTTP ${res.status}`, true);
-                return;
+            try {
+                const res = await postJson('/api/exposure/config', { reset: true });
+                if (!res.ok) {
+                    setModalMsg(elements.exposureModalMsg, res.data.error || res.data.msg || `HTTP ${res.status}`, true);
+                    return;
+                }
+                renderExposureLive(res.data);
+                applyExposureLimitsToInputs(res.data.hw_limits);
+                fillExposureForm(res.data);
+                setModalMsg(elements.exposureModalMsg, '已恢复 IQ 默认自动曝光', false);
+            } catch (err) {
+                setModalMsg(elements.exposureModalMsg, `请求失败: ${err.message}`, true);
+            } finally {
+                elements.btnResetExposure.disabled = false;
             }
-            renderExposureLive(res.data);
-            applyExposureLimitsToInputs(res.data.hw_limits);
-            fillExposureForm(res.data);
-            setModalMsg(elements.exposureModalMsg, '已恢复 IQ 默认自动曝光', false);
         });
     }
 

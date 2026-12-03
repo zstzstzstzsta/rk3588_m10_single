@@ -110,10 +110,13 @@ inline bool validateExposureConfig(const ExposureConfig &cfg,
     const float max_time = std::min(limits.max_time_ms, exposureTimeUpperBoundMs(fps));
     const float min_time = std::max(limits.min_time_ms, kExposureMinTimeMs);
     const float min_gain = std::max(limits.min_gain, kExposureMinGain);
-    const float max_gain = std::max(limits.max_gain, min_gain);
+    // Before the hardware limits are probed (or when the probe failed) the gain
+    // ceiling is unknown: do not reject a persisted value such as 20x on a
+    // sensor that actually supports 32x.
+    const float max_gain = limits.from_hardware ? std::max(limits.max_gain, min_gain)
+                                                : kExposureMaxGain;
 
-    const float times[] = {cfg.ae_min_time_ms, cfg.ae_max_time_ms, cfg.manual_time_ms};
-    for (float v : times) {
+    auto check_time = [&](float v) -> bool {
         if (!std::isfinite(v)) {
             err_msg = "exposure time must be a finite number";
             return false;
@@ -123,10 +126,9 @@ inline bool validateExposureConfig(const ExposureConfig &cfg,
                       std::to_string(std::min(max_time, kExposureMaxTimeMs)) + "] ms";
             return false;
         }
-    }
-
-    const float gains[] = {cfg.ae_min_gain, cfg.ae_max_gain, cfg.manual_gain};
-    for (float v : gains) {
+        return true;
+    };
+    auto check_gain = [&](float v) -> bool {
         if (!std::isfinite(v)) {
             err_msg = "gain must be a finite number";
             return false;
@@ -136,9 +138,21 @@ inline bool validateExposureConfig(const ExposureConfig &cfg,
                       std::to_string(max_gain) + "] x";
             return false;
         }
+        return true;
+    };
+
+    // Only the fields that actually drive the current mode are validated: a
+    // stale ae_max_time_ms (e.g. 33.00 ms while the sensor tops out at 32.8 ms)
+    // must not block switching to manual exposure or restoring the IQ range.
+    if (cfg.mode == "manual") {
+        return check_time(cfg.manual_time_ms) && check_gain(cfg.manual_gain);
     }
 
-    if (cfg.mode == "auto") {
+    if (cfg.ae_range_custom) {
+        if (!check_time(cfg.ae_min_time_ms) || !check_time(cfg.ae_max_time_ms) ||
+            !check_gain(cfg.ae_min_gain) || !check_gain(cfg.ae_max_gain)) {
+            return false;
+        }
         if (cfg.ae_min_time_ms > cfg.ae_max_time_ms) {
             err_msg = "ae_min_time_ms must be <= ae_max_time_ms";
             return false;

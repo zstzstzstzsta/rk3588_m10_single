@@ -280,17 +280,7 @@ bool SingleCamPipelineManager::applyExposureConfigLocked(const ExposureConfig &c
     if (!validateExposureConfig(cfg, hw_limits_, fps, err_msg)) {
         return false;
     }
-    M10ServerConfig srv_snap;
-    HillClimbingConfig af_snap;
-    {
-        std::lock_guard<std::mutex> lock(cfg_mutex_);
-        srv_cfg_.exposure = cfg;
-        srv_snap = srv_cfg_;
-        af_snap = af_cfg_;
-    }
-    if (!srv_snap.config_file_path.empty()) {
-        M10ConfigLoader::saveToFile(srv_snap.config_file_path, af_snap, srv_snap);
-    }
+    persistExposureConfigLocked(cfg);
     return true;
 }
 

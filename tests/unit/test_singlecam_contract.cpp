@@ -569,6 +569,58 @@ int main() {
             assert(chk_srv.exposure.ae_range_custom == false);
         }
 
+        // (6b) Only the fields that drive the active mode are validated. A real
+        //      IMX586 reports ~32.8 ms at 30 fps, so a stale ae_max_time_ms of
+        //      33.00 ms must not block manual mode or the IQ default range.
+        {
+            ExposureHwLimits narrow;
+            narrow.min_time_ms = 0.05f;
+            narrow.max_time_ms = 32.80f;
+            narrow.min_gain = 1.0f;
+            narrow.max_gain = 16.0f;
+            narrow.from_hardware = true;
+
+            ExposureConfig manual_cfg;
+            manual_cfg.mode = "manual";
+            manual_cfg.manual_time_ms = 1.00f;
+            manual_cfg.manual_gain = 2.0f;
+            manual_cfg.ae_max_time_ms = 33.00f; // stale, inactive in manual mode
+            manual_cfg.ae_min_gain = 1.0f;
+            manual_cfg.ae_max_gain = 16.0f;
+            std::string err;
+            assert(validateExposureConfig(manual_cfg, narrow, 30, err));
+
+            ExposureConfig auto_default;
+            auto_default.mode = "auto";
+            auto_default.ae_range_custom = false;
+            auto_default.ae_max_time_ms = 33.00f;
+            assert(validateExposureConfig(auto_default, narrow, 30, err));
+
+            ExposureConfig auto_custom = manual_cfg;
+            auto_custom.mode = "auto";
+            auto_custom.ae_range_custom = true;
+            assert(!validateExposureConfig(auto_custom, narrow, 30, err));
+
+            // Unprobed limits must not reject a persisted gain above the 16x
+            // software default on a sensor that actually supports 32x.
+            ExposureHwLimits unprobed;
+            unprobed.from_hardware = false;
+            ExposureConfig high_gain = auto_default;
+            high_gain.ae_range_custom = true;
+            high_gain.ae_min_time_ms = 0.10f;
+            high_gain.ae_max_time_ms = 2.00f;
+            high_gain.ae_min_gain = 1.0f;
+            high_gain.ae_max_gain = 20.0f;
+            assert(validateExposureConfig(high_gain, unprobed, 30, err));
+        }
+
+        // (6c) Same scenario through the HTTP route: switching to manual only
+        //      sends manual fields and still succeeds with ae_max_time_ms = 33.
+        exp_post.body = R"({"mode":"manual","manual_time_ms":1.00,"manual_gain":2.0})";
+        assert(server.dispatchRequestForTest(exp_post).status_code == 200);
+        exp_post.body = R"({"reset": true})";
+        assert(server.dispatchRequestForTest(exp_post).status_code == 200);
+
         // (7) Cross-route anti-rollback: saving AF config afterwards must keep the
         //     exposure section (the HTTP cache is synced from the pipeline).
         exp_post.body = R"({"mode":"auto","ae_range_custom":true,"ae_min_time_ms":0.50,"ae_max_time_ms":1.00})";
