@@ -1,3 +1,4 @@
+#include "af_http_router.hpp"
 #include "af_http_server.hpp"
 #include "af_server_types.hpp"
 #include "m10_af_stats_provider.hpp"
@@ -75,6 +76,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    rkdv::af::AfHttpRouter::setStaticWebDirs({"/userdata/rk3588_m10_single/web/", "/userdata/web/", "web/"});
     rkdv::af::AfHttpServer http_server(srv_cfg, af_cfg, &motor, &stats_provider, &pipeline);
     if (!http_server.start()) {
         std::cerr << "[main] Failed to start AfHttpServer on port " << srv_cfg.http_port << "\n";
