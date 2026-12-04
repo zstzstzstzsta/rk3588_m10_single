@@ -14,7 +14,7 @@ constexpr float kExposureMaxTimeMs = 33.0f;
 // Software floor: 0.01 ms resolution is enough for the short shutters used by
 // passing-vehicle capture (0.25 / 0.50 / 1.00 / 2.00 ms).
 constexpr float kExposureMinTimeMs = 0.01f;
-constexpr float kExposureMinGain = 1.0f;
+constexpr float kExposureMinGain = 1.123f;
 constexpr float kExposureMaxGain = 256.0f;
 // Below this exposure time the 50 Hz anti-flicker constraint would snap the
 // shutter back to 10 ms multiples, so it has to be suspended.
@@ -26,16 +26,16 @@ struct ExposureConfig {
     bool ae_range_custom{false};       // false: keep the IQ default AE range
     float ae_min_time_ms{0.10f};       // auto exposure min time (ms)
     float ae_max_time_ms{33.00f};      // auto exposure max time (ms), <= 33.0
-    float ae_min_gain{1.0f};           // auto exposure min sensor gain (x)
+    float ae_min_gain{kExposureMinGain}; // auto exposure min sensor gain (x)
     float ae_max_gain{16.0f};          // auto exposure max sensor gain (x)
     float manual_time_ms{2.00f};       // manual exposure time (ms)
-    float manual_gain{1.0f};           // manual sensor gain (x)
+    float manual_gain{kExposureMinGain}; // manual sensor gain (x)
 };
 
 struct ExposureHwLimits {
     float min_time_ms{0.05f};
     float max_time_ms{33.00f};
-    float min_gain{1.0f};
+    float min_gain{kExposureMinGain};
     float max_gain{16.0f};
     bool from_hardware{false};         // true: probed via queryExpResInfo
 };
@@ -116,12 +116,13 @@ inline bool validateExposureConfig(const ExposureConfig &cfg,
     const float max_gain = limits.from_hardware ? std::max(limits.max_gain, min_gain)
                                                 : kExposureMaxGain;
 
+    constexpr float kBoundEps = 1e-4f;
     auto check_time = [&](float v) -> bool {
         if (!std::isfinite(v)) {
             err_msg = "exposure time must be a finite number";
             return false;
         }
-        if (v < min_time || v > max_time) {
+        if (v < min_time - kBoundEps || v > max_time + kBoundEps) {
             err_msg = "exposure time must be in [" + std::to_string(min_time) + ", " +
                       std::to_string(std::min(max_time, kExposureMaxTimeMs)) + "] ms";
             return false;
@@ -133,7 +134,7 @@ inline bool validateExposureConfig(const ExposureConfig &cfg,
             err_msg = "gain must be a finite number";
             return false;
         }
-        if (v < min_gain || v > max_gain) {
+        if (v < min_gain - kBoundEps || v > max_gain + kBoundEps) {
             err_msg = "gain must be in [" + std::to_string(min_gain) + ", " +
                       std::to_string(max_gain) + "] x";
             return false;

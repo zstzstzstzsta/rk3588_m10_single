@@ -514,10 +514,10 @@ bool M10ConfigLoader::saveToFile(const std::string &ini_path,
         << "ae_range_custom = " << (server_cfg.exposure.ae_range_custom ? "true" : "false") << "\n"
         << "ae_min_time_ms = " << fmtFloat(server_cfg.exposure.ae_min_time_ms, 2) << "\n"
         << "ae_max_time_ms = " << fmtFloat(server_cfg.exposure.ae_max_time_ms, 2) << "\n"
-        << "ae_min_gain = " << fmtFloat(server_cfg.exposure.ae_min_gain, 2) << "\n"
-        << "ae_max_gain = " << fmtFloat(server_cfg.exposure.ae_max_gain, 2) << "\n"
+        << "ae_min_gain = " << fmtFloat(server_cfg.exposure.ae_min_gain, 3) << "\n"
+        << "ae_max_gain = " << fmtFloat(server_cfg.exposure.ae_max_gain, 3) << "\n"
         << "manual_time_ms = " << fmtFloat(server_cfg.exposure.manual_time_ms, 2) << "\n"
-        << "manual_gain = " << fmtFloat(server_cfg.exposure.manual_gain, 2) << "\n";
+        << "manual_gain = " << fmtFloat(server_cfg.exposure.manual_gain, 3) << "\n";
 
     if (!atomicWriteFileWithFsync(ini_path, ofs.str())) {
         std::cerr << "[M10ConfigLoader] Failed to write & fsync INI: " << ini_path << "\n";

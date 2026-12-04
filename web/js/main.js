@@ -495,17 +495,25 @@
         updateExposureHints();
     }
 
+    function formatGainInput(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return '1.123';
+        const s3 = n.toFixed(3);
+        return s3.endsWith('0') ? n.toFixed(2) : s3;
+    }
+
     function syncManualGain(source) {
         if (source === 'slider') {
             const g = elements.manualGainSlider ? elements.manualGainSlider.value : '';
-            if (elements.manualGainInput) elements.manualGainInput.value = Number(g).toFixed(1);
-            if (elements.manualGainVal) elements.manualGainVal.textContent = Number(g).toFixed(1);
+            const formatted = formatGainInput(g);
+            if (elements.manualGainInput) elements.manualGainInput.value = formatted;
+            if (elements.manualGainVal) elements.manualGainVal.textContent = formatted;
             return;
         }
         const raw = elements.manualGainInput ? String(elements.manualGainInput.value).trim() : '';
         if (raw !== '' && Number.isFinite(Number(raw))) {
             if (elements.manualGainSlider) elements.manualGainSlider.value = raw;
-            if (elements.manualGainVal) elements.manualGainVal.textContent = Number(raw).toFixed(1);
+            if (elements.manualGainVal) elements.manualGainVal.textContent = formatGainInput(raw);
         }
     }
 
@@ -513,22 +521,24 @@
         if (!elements.manualGainInput) return;
         const raw = String(elements.manualGainInput.value).trim();
         if (raw === '' || !Number.isFinite(Number(raw))) return;
-        let v = Number(raw);
+        const limits = exposureHwLimits || {};
+        const minG = Number(limits.min_gain) || 1.123;
+        const maxG = Math.max(minG, Number(limits.max_gain) || 128);
+        const v = Math.min(Math.max(Number(raw), minG), maxG);
         if (elements.manualGainSlider) {
-            elements.manualGainSlider.value = raw;
-            const clamped = Number(elements.manualGainSlider.value);
-            if (Number.isFinite(clamped)) v = clamped;
+            elements.manualGainSlider.value = String(v);
         }
-        elements.manualGainInput.value = v.toFixed(1);
-        if (elements.manualGainVal) elements.manualGainVal.textContent = v.toFixed(1);
+        const formatted = formatGainInput(v);
+        elements.manualGainInput.value = formatted;
+        if (elements.manualGainVal) elements.manualGainVal.textContent = formatted;
     }
 
     function applyExposureLimitsToInputs(limits) {
         if (!limits) return;
         const minTime = Number(limits.min_time_ms) || 0.05;
         const maxTime = Math.min(33, Number(limits.max_time_ms) || 33);
-        const minGain = Number(limits.min_gain) || 1;
-        const maxGain = Number(limits.max_gain) || 16;
+        const minGain = Number(limits.min_gain) || 1.123;
+        const maxGain = Number(limits.max_gain) || 128;
         for (const el of [elements.aeMinTimeInput, elements.aeMaxTimeInput, elements.manualTimeInput]) {
             if (!el) continue;
             el.min = String(minTime);
@@ -554,16 +564,31 @@
         const radio = document.querySelector(`input[name="expMode"][value="${manual ? 'manual' : 'auto'}"]`);
         if (radio) radio.checked = true;
         if (elements.chkAeRangeCustom) elements.chkAeRangeCustom.checked = Boolean(d.ae_range_custom);
-        if (elements.aeMinTimeInput) elements.aeMinTimeInput.value = Number(d.ae_min_time_ms).toFixed(2);
-        if (elements.aeMaxTimeInput) elements.aeMaxTimeInput.value = Number(d.ae_max_time_ms).toFixed(2);
-        if (elements.aeMinGainInput) elements.aeMinGainInput.value = Number(d.ae_min_gain).toFixed(1);
-        if (elements.aeMaxGainInput) elements.aeMaxGainInput.value = Number(d.ae_max_gain).toFixed(1);
-        if (elements.manualTimeSlider) elements.manualTimeSlider.value = String(d.manual_time_ms);
-        if (elements.manualTimeInput) elements.manualTimeInput.value = Number(d.manual_time_ms).toFixed(2);
-        if (elements.manualTimeVal) elements.manualTimeVal.textContent = Number(d.manual_time_ms).toFixed(2);
-        if (elements.manualGainSlider) elements.manualGainSlider.value = String(d.manual_gain);
-        if (elements.manualGainInput) elements.manualGainInput.value = Number(d.manual_gain).toFixed(1);
-        if (elements.manualGainVal) elements.manualGainVal.textContent = Number(d.manual_gain).toFixed(1);
+
+        const limits = d.hw_limits || exposureHwLimits || {};
+        const minT = Number(limits.min_time_ms) || 0.05;
+        const maxT = Math.max(minT, Math.min(33, Number(limits.max_time_ms) || 33));
+        const minG = Number(limits.min_gain) || 1.123;
+        const maxG = Math.max(minG, Number(limits.max_gain) || 128);
+        const clamp = (v, lo, hi) => Math.min(Math.max(Number(v), lo), hi);
+
+        const aeMinT = clamp(d.ae_min_time_ms, minT, maxT);
+        const aeMaxT = Math.max(aeMinT, clamp(d.ae_max_time_ms, minT, maxT));
+        const aeMinG = clamp(d.ae_min_gain, minG, maxG);
+        const aeMaxG = Math.max(aeMinG, clamp(d.ae_max_gain, minG, maxG));
+        const manT = clamp(d.manual_time_ms, minT, maxT);
+        const manG = clamp(d.manual_gain, minG, maxG);
+
+        if (elements.aeMinTimeInput) elements.aeMinTimeInput.value = aeMinT.toFixed(2);
+        if (elements.aeMaxTimeInput) elements.aeMaxTimeInput.value = aeMaxT.toFixed(2);
+        if (elements.aeMinGainInput) elements.aeMinGainInput.value = formatGainInput(aeMinG);
+        if (elements.aeMaxGainInput) elements.aeMaxGainInput.value = formatGainInput(aeMaxG);
+        if (elements.manualTimeSlider) elements.manualTimeSlider.value = String(manT);
+        if (elements.manualTimeInput) elements.manualTimeInput.value = manT.toFixed(2);
+        if (elements.manualTimeVal) elements.manualTimeVal.textContent = manT.toFixed(2);
+        if (elements.manualGainSlider) elements.manualGainSlider.value = String(manG);
+        if (elements.manualGainInput) elements.manualGainInput.value = formatGainInput(manG);
+        if (elements.manualGainVal) elements.manualGainVal.textContent = formatGainInput(manG);
         updateExposurePanels();
         updateAeInputsDisabled();
         updateExposureHints();
@@ -576,7 +601,7 @@
         exposureHwLimits = limits;
         const timeText = live.valid ? `${Number(live.exp_time_ms).toFixed(2)}ms (${formatShutter(live.exp_time_ms)})` : '--';
         const rangeText = `时间 ${Number(limits.min_time_ms || 0).toFixed(2)}~${Number(limits.max_time_ms || 33).toFixed(2)}ms`;
-        const gainText = `增益 ${Number(limits.min_gain || 1).toFixed(2)}~${Number(limits.max_gain || 16).toFixed(2)}x`;
+        const gainText = `增益 ${formatGainInput(limits.min_gain || 1.123)}~${formatGainInput(limits.max_gain || 128)}x`;
         elements.exposureLiveStatus.textContent =
             `${d.mode === 'manual' ? '手动' : '自动'} | 生效 ${timeText} | 总增益 ${Number(live.total_gain || 1).toFixed(2)}x | ` +
             `亮度 ${Number(live.mean_luma || 0).toFixed(1)} | ${Number(live.fps || 0).toFixed(0)}fps | ` +
@@ -637,12 +662,12 @@
         if (mode === 'auto') {
             payload.ae_range_custom = Boolean(elements.chkAeRangeCustom && elements.chkAeRangeCustom.checked);
             payload.ae_min_time_ms = readNumber(elements.aeMinTimeInput, 0.10);
-            payload.ae_max_time_ms = readNumber(elements.aeMaxTimeInput, 33.0);
-            payload.ae_min_gain = readNumber(elements.aeMinGainInput, 1.0);
+            payload.ae_max_time_ms = readNumber(elements.aeMaxTimeInput, 30.0);
+            payload.ae_min_gain = readNumber(elements.aeMinGainInput, 1.123);
             payload.ae_max_gain = readNumber(elements.aeMaxGainInput, 16.0);
         } else {
             payload.manual_time_ms = readNumber(elements.manualTimeInput, 2.0);
-            payload.manual_gain = readNumber(elements.manualGainInput, 1.0);
+            payload.manual_gain = readNumber(elements.manualGainInput, 1.123);
         }
         for (const key of Object.keys(payload)) {
             if (typeof payload[key] === 'number' && !Number.isFinite(payload[key])) {

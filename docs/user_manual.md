@@ -132,11 +132,11 @@
 | **曝光模式** | `auto` / `manual` | `auto` 为自动曝光（可限制范围），`manual` 为手动固定曝光时间与增益。 |
 | **自定义范围限制** | 开启 / 关闭 | 仅自动模式有效。关闭时沿用 IQ 文件中的默认 AE 范围。 |
 | **曝光时间下限 / 上限 (ms)** | `0.01 ~ 33.00`（同时受 `1000 / fps` 与硬件范围约束） | 精度 `0.01 ms`。抓拍常用上限为 `0.25 ~ 4.0 ms`。上限低于 `10 ms` 时自动关闭 50Hz 抗闪烁。 |
-| **增益下限 / 上限 (x)** | `1.0 ~ 硬件上限`（通常 `16.0`） | 优先使用传感器模拟增益，避免数字增益抬高底噪。 |
+| **增益下限 / 上限 (x)** | `1.123 ~ 硬件上限`（IMX586 为 `128.0`） | 优先使用传感器模拟增益，避免数字增益抬高底噪。 |
 | **手动曝光时间 (ms)** | `0.01 ~ 33.00` | 手动模式下的固定曝光时间，滑块与数值框联动。 |
-| **手动增益 (x)** | `1.0 ~ 硬件上限` | 手动模式下的固定模拟增益，ISP 数字增益强制为 `1.0`。 |
+| **手动增益 (x)** | `1.123 ~ 硬件上限` | 手动模式下的固定传感器增益，ISP 数字增益强制为 `1.0`。 |
 
-> 校验规则：模式非法、数值非数字、曝光时间超出硬件范围或 `33 ms`、增益小于 `1.0`、自动模式下下限大于上限，接口均返回 `400 Bad Request`。校验只针对当前模式实际生效的字段——手动模式仅校验手动时间与增益，自动模式仅在勾选「自定义范围限制」时校验范围字段，因此切换模式不会被另一模式的残留值阻塞。
+> 校验规则：模式非法、数值非数字、曝光时间超出硬件范围或 `33 ms`、增益小于 `1.123`、自动模式下下限大于上限，接口均返回 `400 Bad Request`。校验只针对当前模式实际生效的字段——手动模式仅校验手动时间与增益，自动模式仅在勾选「自定义范围限制」时校验范围字段，因此切换模式不会被另一模式的残留值阻塞。
 
 ---
 
@@ -159,6 +159,6 @@
 | | `POST /api/af/track` | 开关齐焦追焦，请求体如 `{"enabled": true}` |
 | | `POST /api/af/caf/enable` | 开关连续自动对焦，请求体如 `{"enabled": true}` |
 | **在线配置** | `GET /api/af/config` / `POST /api/af/config` | 读取或更新对焦联动参数（如 `{"roi_ae_sync": true}`） |
-| | `GET /api/exposure/config` / `POST /api/exposure/config` | 读取曝光配置、硬件范围与实时生效值；更新示例 `{"mode":"auto","ae_range_custom":true,"ae_min_time_ms":0.10,"ae_max_time_ms":2.00,"ae_min_gain":1.0,"ae_max_gain":8.0}`，或手动 `{"mode":"manual","manual_time_ms":1.00,"manual_gain":1.5}`，恢复默认 `{"reset": true}` |
+| | `GET /api/exposure/config` / `POST /api/exposure/config` | 读取曝光配置、硬件范围与实时生效值；更新示例 `{"mode":"auto","ae_range_custom":true,"ae_min_time_ms":0.10,"ae_max_time_ms":2.00,"ae_min_gain":1.123,"ae_max_gain":8.0}`，或手动 `{"mode":"manual","manual_time_ms":1.00,"manual_gain":1.5}`，恢复默认 `{"reset": true}` |
 | | `GET /api/rtsp/config` / `POST /api/rtsp/config` | 读取或更新 RTSP 编码推流配置并重启推流 |
 | | `GET /api/network/config` / `POST /api/network/config` | 读取或更新网口网络配置 |

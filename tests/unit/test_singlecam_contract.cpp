@@ -471,12 +471,16 @@ int main() {
         assert(exp_srv.exposure.ae_range_custom == false);
         assert(std::fabs(exp_srv.exposure.ae_min_time_ms - 0.10f) < 1e-4f);
         assert(std::fabs(exp_srv.exposure.ae_max_time_ms - 33.00f) < 1e-4f);
+        assert(std::fabs(exp_srv.exposure.ae_min_gain - 1.123f) < 1e-4f);
         assert(std::fabs(exp_srv.exposure.ae_max_gain - 16.00f) < 1e-4f);
         assert(std::fabs(exp_srv.exposure.manual_time_ms - 2.00f) < 1e-4f);
+        assert(std::fabs(exp_srv.exposure.manual_gain - 1.123f) < 1e-4f);
 
         exp_srv.exposure.ae_min_time_ms = 0.25f;
         exp_srv.exposure.ae_max_time_ms = 2.00f;
+        exp_srv.exposure.ae_min_gain = 1.123f;
         exp_srv.exposure.manual_time_ms = 0.50f;
+        exp_srv.exposure.manual_gain = 1.123f;
         const std::string exp_ini = "/tmp/test_singlecam_exposure_roundtrip.ini";
         assert(M10ConfigLoader::saveToFile(exp_ini, exp_af, exp_srv));
         HillClimbingConfig exp_af2;
@@ -484,7 +488,9 @@ int main() {
         assert(M10ConfigLoader::loadFromFile(exp_ini, exp_af2, exp_srv2));
         assert(std::fabs(exp_srv2.exposure.ae_min_time_ms - 0.25f) < 1e-4f);
         assert(std::fabs(exp_srv2.exposure.ae_max_time_ms - 2.00f) < 1e-4f);
+        assert(std::fabs(exp_srv2.exposure.ae_min_gain - 1.123f) < 1e-4f);
         assert(std::fabs(exp_srv2.exposure.manual_time_ms - 0.50f) < 1e-4f);
+        assert(std::fabs(exp_srv2.exposure.manual_gain - 1.123f) < 1e-4f);
         std::remove(exp_ini.c_str());
 
         // (2) GET /api/exposure/config exposes config + hw_limits + live.
@@ -507,7 +513,7 @@ int main() {
         HttpRequest exp_post;
         exp_post.method = "POST";
         exp_post.path = "/api/exposure/config";
-        exp_post.body = R"({"mode":"auto","ae_range_custom":true,"ae_min_time_ms":0.10,"ae_max_time_ms":2.00,"ae_min_gain":1.0,"ae_max_gain":8.0})";
+        exp_post.body = R"({"mode":"auto","ae_range_custom":true,"ae_min_time_ms":0.10,"ae_max_time_ms":2.00,"ae_min_gain":1.123,"ae_max_gain":8.0})";
         exp_resp = server.dispatchRequestForTest(exp_post);
         assert(exp_resp.status_code == 200);
         auto exp_ok = nlohmann::json::parse(exp_resp.body);
@@ -544,8 +550,9 @@ int main() {
                  R"({"mode":"auto","ae_max_time_ms":50.0})",
                  R"({"mode":"auto","ae_min_time_ms":0.0})",
                  R"({"mode":"auto","ae_range_custom":true,"ae_min_time_ms":4.0,"ae_max_time_ms":2.0})",
-                 R"({"mode":"auto","ae_min_gain":8.0,"ae_max_gain":2.0})",
-                 R"({"mode":"auto","ae_min_gain":0.5})",
+                 R"({"mode":"auto","ae_range_custom":true,"ae_min_gain":8.0,"ae_max_gain":2.0})",
+                 R"({"mode":"auto","ae_range_custom":true,"ae_min_gain":1.0})",
+                 R"({"mode":"manual","manual_gain":1.0})",
                  R"({"mode":"manual","manual_gain":0.2})",
                  R"({"mode":123})",
                  R"({"mode":"auto","ae_max_time_ms":"fast"})"
@@ -574,18 +581,18 @@ int main() {
         //      33.00 ms must not block manual mode or the IQ default range.
         {
             ExposureHwLimits narrow;
-            narrow.min_time_ms = 0.05f;
-            narrow.max_time_ms = 32.80f;
-            narrow.min_gain = 1.0f;
-            narrow.max_gain = 16.0f;
+            narrow.min_time_ms = 0.087f;
+            narrow.max_time_ms = 30.00f;
+            narrow.min_gain = 1.1230000257f;
+            narrow.max_gain = 128.0f;
             narrow.from_hardware = true;
 
             ExposureConfig manual_cfg;
             manual_cfg.mode = "manual";
             manual_cfg.manual_time_ms = 1.00f;
-            manual_cfg.manual_gain = 2.0f;
+            manual_cfg.manual_gain = 1.123f;
             manual_cfg.ae_max_time_ms = 33.00f; // stale, inactive in manual mode
-            manual_cfg.ae_min_gain = 1.0f;
+            manual_cfg.ae_min_gain = 1.123f;
             manual_cfg.ae_max_gain = 16.0f;
             std::string err;
             assert(validateExposureConfig(manual_cfg, narrow, 30, err));
@@ -609,7 +616,7 @@ int main() {
             high_gain.ae_range_custom = true;
             high_gain.ae_min_time_ms = 0.10f;
             high_gain.ae_max_time_ms = 2.00f;
-            high_gain.ae_min_gain = 1.0f;
+            high_gain.ae_min_gain = 1.123f;
             high_gain.ae_max_gain = 20.0f;
             assert(validateExposureConfig(high_gain, unprobed, 30, err));
         }
